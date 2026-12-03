@@ -685,7 +685,19 @@ bool EnvironmentSensorManager::querySensors(uint8_t requester_permissions, Cayen
   next_available_channel = TELEM_CHANNEL_SELF + 1;
 
   if (requester_permissions & TELEM_PERM_LOCATION && gps_active) {
+#if TELEM_GPS_FIX_INFO
+    // Fix status + satellite count, and only report a position while it's current
+    // (otherwise the last known position would look like a fresh one).
+    bool fix = _location != NULL && _location->isValid();
+    if (fix) {
+      telemetry.addGPS(TELEM_CHANNEL_SELF, node_lat, node_lon, node_altitude);
+    }
+    telemetry.addPresence(TELEM_CHANNEL_SELF, fix ? 1 : 0);   // GPS fix: 1 = yes
+    long sats = _location != NULL ? _location->satellitesCount() : 0;
+    telemetry.addDigitalInput(TELEM_CHANNEL_SELF, sats < 0 ? 0 : (sats > 255 ? 255 : sats));   // satellites
+#else
     telemetry.addGPS(TELEM_CHANNEL_SELF, node_lat, node_lon, node_altitude);
+#endif
   }
 
   if (requester_permissions & TELEM_PERM_ENVIRONMENT) {
