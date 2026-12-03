@@ -271,6 +271,9 @@ private:
 
   void checkCLIRescueCmd();
   bool handleCommand(const char* text, uint32_t sender_timestamp, char* reply);
+#if COMPANION_EXTRA_CLI
+  bool handleExtraCommand(const char* command, uint32_t sender_timestamp, char* reply);
+#endif
   void checkSerialInterface();
   bool isValidClientRepeatFreq(uint32_t f) const;
 

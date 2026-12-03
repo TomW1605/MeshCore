@@ -5,6 +5,9 @@
 #include <WiFi.h>
 #endif
 #include <Mesh.h>
+#if COMPANION_EXTRA_CLI
+#include <helpers/StatsFormatHelper.h>
+#endif
 
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
@@ -2273,8 +2276,241 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+#if COMPANION_EXTRA_CLI
+  if (handleExtraCommand(command, sender_timestamp, reply)) return true;
+#endif
+
   return false;  // not handled
 }
+
+#if COMPANION_EXTRA_CLI
+// Remote-admin commands from the repeater/sensor CLI (CommonCLI), so tools that manage
+// nodes that way (e.g. Home Assistant) work against this companion too. Replies use the
+// same text as CommonCLI.
+static void formatClock(char* reply, const char* prefix, uint32_t secs) {
+  DateTime dt = DateTime(secs);
+  sprintf(reply, "%s%02d:%02d - %d/%d/%d UTC", prefix, dt.hour(), dt.minute(), dt.day(), dt.month(), dt.year());
+}
+
+bool MyMesh::handleExtraCommand(const char* command, uint32_t sender_timestamp, char* reply) {
+  if (strcmp(command, "advert") == 0) {   // flood advert
+    mesh::Packet* pkt = (_prefs.advert_loc_policy == ADVERT_LOC_NONE)
+        ? createSelfAdvert(_prefs.node_name)
+        : createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+    if (pkt) {
+      TransportKey default_scope;
+      memcpy(&default_scope.key, _prefs.default_scope_key, sizeof(default_scope.key));
+      sendFloodScoped(default_scope, pkt, 1500);   // delay: let the CLI reply go first
+      strcpy(reply, "OK - Advert sent");
+    } else {
+      strcpy(reply, "Error");
+    }
+    return true;
+  }
+  if (strcmp(command, "advert.zerohop") == 0) {
+    strcpy(reply, advert() ? "OK - zerohop advert sent" : "Error");
+    return true;
+  }
+  if (strcmp(command, "clock sync") == 0) {
+    uint32_t curr = getRTCClock()->getCurrentTime();
+    if (sender_timestamp > curr) {
+      getRTCClock()->setCurrentTime(sender_timestamp + 1);
+      formatClock(reply, "OK - clock set: ", getRTCClock()->getCurrentTime());
+    } else {
+      strcpy(reply, "ERR: clock cannot go backwards");
+    }
+    return true;
+  }
+  if (strcmp(command, "clock") == 0) {
+    formatClock(reply, "", getRTCClock()->getCurrentTime());
+    return true;
+  }
+  if (memcmp(command, "time ", 5) == 0) {
+    uint32_t secs = strtoul(&command[5], NULL, 10);
+    if (secs > getRTCClock()->getCurrentTime()) {
+      getRTCClock()->setCurrentTime(secs);
+      formatClock(reply, "OK - clock set: ", getRTCClock()->getCurrentTime());
+    } else {
+      strcpy(reply, "(ERR: clock cannot go backwards)");
+    }
+    return true;
+  }
+  if (strcmp(command, "power") == 0) {
+    snprintf(reply, 160, "batt:%u mV usb:%s solar_chg:%s ext:%s charger:%s",
+             (unsigned)board.getBattMilliVolts(),
+             board.hasUsbPowerDetect() ? (board.isUsbPowered() ? "yes" : "no") : "n/a",
+             board.hasSolarChargerDetect() ? (board.isSolarChargerActive() ? "yes" : "no") : "n/a",
+             board.isExternalPowered() ? "yes" : "no",
+             board.isChargerActive() ? "yes" : "no");
+    return true;
+  }
+  if (strcmp(command, "stats-core") == 0) {
+    StatsFormatHelper::formatCoreStats(reply, board, *_ms, _err_flags, _mgr);
+    return true;
+  }
+  if (strcmp(command, "stats-radio") == 0) {
+    StatsFormatHelper::formatRadioStats(reply, _radio, radio_driver, getTotalAirTime(), getReceiveAirTime());
+    return true;
+  }
+  if (strcmp(command, "stats-packets") == 0) {
+    StatsFormatHelper::formatPacketStats(reply, radio_driver, getNumSentFlood(), getNumSentDirect(),
+                                         getNumRecvFlood(), getNumRecvDirect());
+    return true;
+  }
+  if (strcmp(command, "get public.key") == 0) {
+    strcpy(reply, "> ");
+    mesh::Utils::toHex(&reply[2], self_id.pub_key, PUB_KEY_SIZE);
+    return true;
+  }
+  if (strcmp(command, "get role") == 0) {
+#if SENSOR_SUBSCRIPTIONS
+    strcpy(reply, "> companion+sensor");
+#else
+    strcpy(reply, "> companion");
+#endif
+    return true;
+  }
+  if (strcmp(command, "get lat") == 0) {
+    sprintf(reply, "> %s", StrHelper::ftoa(_prefs.node_lat));
+    return true;
+  }
+  if (strcmp(command, "get lon") == 0) {
+    sprintf(reply, "> %s", StrHelper::ftoa(_prefs.node_lon));
+    return true;
+  }
+  if (memcmp(command, "set lat ", 8) == 0) {
+    _prefs.node_lat = atof(&command[8]);
+    savePrefs();
+    strcpy(reply, "OK");
+    return true;
+  }
+  if (memcmp(command, "set lon ", 8) == 0) {
+    _prefs.node_lon = atof(&command[8]);
+    savePrefs();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // ---- sensor settings
+  if (memcmp(command, "sensor get ", 11) == 0) {
+    const char* val = sensors.getSettingByKey(&command[11]);
+    if (val != NULL) {
+      sprintf(reply, "> %s", val);
+    } else {
+      strcpy(reply, "null");
+    }
+    return true;
+  }
+  if (memcmp(command, "sensor set ", 11) == 0) {
+    char tmp[80];
+    StrHelper::strncpy(tmp, &command[11], sizeof(tmp));
+    const char* parts[2];
+    int num = mesh::Utils::parseTextParts(tmp, parts, 2, ' ');
+    const char* key = (num > 0) ? parts[0] : "";
+    const char* value = (num > 1) ? parts[1] : "null";
+    strcpy(reply, sensors.setSettingValue(key, value) ? "ok" : "can't find custom var");
+    return true;
+  }
+  if (memcmp(command, "sensor list", 11) == 0) {
+    int start = strlen(command) > 11 ? atoi(&command[12]) : 0;
+    int end = sensors.getNumSettings();
+    if (start >= end) {
+      strcpy(reply, "no custom var");
+    } else {
+      char* dp = reply;
+      sprintf(dp, "%d vars\n", end);
+      dp = strchr(dp, 0);
+      int i;
+      for (i = start; i < end && (dp - reply < 134); i++) {
+        sprintf(dp, "%s=%s\n", sensors.getSettingName(i), sensors.getSettingValue(i));
+        dp = strchr(dp, 0);
+      }
+      if (i < end) {
+        sprintf(dp, "... next:%d", i);
+      } else {
+        *(dp - 1) = 0;   // remove last newline
+      }
+    }
+    return true;
+  }
+
+#if ENV_INCLUDE_GPS == 1
+  // ---- GPS
+  if (strcmp(command, "gps on") == 0 || strcmp(command, "gps off") == 0) {
+    bool on = command[5] == 'n';
+    if (sensors.setSettingValue("gps", on ? "1" : "0")) {
+      _prefs.gps_enabled = on ? 1 : 0;
+      savePrefs();
+      strcpy(reply, "ok");
+    } else {
+      strcpy(reply, "gps toggle not found");
+    }
+    return true;
+  }
+  if (strcmp(command, "gps sync") == 0) {
+    LocationProvider* l = sensors.getLocationProvider();
+    if (l != NULL) {
+      l->syncTime();
+      strcpy(reply, "ok");
+    } else {
+      strcpy(reply, "gps provider not found");
+    }
+    return true;
+  }
+  if (strcmp(command, "gps diag") == 0) {
+    LocationProvider* l = sensors.getLocationProvider();
+    if (l != NULL) {
+      const char* setting = sensors.getSettingByKey("gps");
+      bool requested = setting != NULL && strcmp(setting, "1") == 0;
+      int n = snprintf(reply, 160, "req:%u ", requested ? 1U : 0U);
+      if (n > 0 && n < 160) l->formatDiagnostics(reply + n, 160 - n);
+    } else {
+      strcpy(reply, "gps provider not found");
+    }
+    return true;
+  }
+  if (strcmp(command, "gps setloc") == 0) {
+    _prefs.node_lat = sensors.node_lat;
+    _prefs.node_lon = sensors.node_lon;
+    savePrefs();
+    strcpy(reply, "ok");
+    return true;
+  }
+  if (memcmp(command, "gps advert", 10) == 0) {
+    // companions only have 'none' and 'share' (adverts carry the live GPS position)
+    if (command[10] == 0) {
+      sprintf(reply, "> %s", _prefs.advert_loc_policy == ADVERT_LOC_NONE ? "none" : "share");
+    } else if (strcmp(&command[11], "none") == 0) {
+      _prefs.advert_loc_policy = ADVERT_LOC_NONE; savePrefs(); strcpy(reply, "ok");
+    } else if (strcmp(&command[11], "share") == 0) {
+      _prefs.advert_loc_policy = ADVERT_LOC_SHARE; savePrefs(); strcpy(reply, "ok");
+    } else {
+      strcpy(reply, "error (none|share)");
+    }
+    return true;
+  }
+  if (strcmp(command, "gps") == 0) {
+    LocationProvider* l = sensors.getLocationProvider();
+    if (l != NULL) {
+      if (l->isEnabled()) {
+        const char* setting = sensors.getSettingByKey("gps");
+        bool active = setting != NULL && strcmp(setting, "1") == 0;
+        sprintf(reply, "on, %s, %s, %d sats, every %us", active ? "active" : "deactivated",
+                l->isValid() ? "fix" : "no fix", (int)l->satellitesCount(),
+                _prefs.gps_interval > 0 ? (unsigned)_prefs.gps_interval : 1U);
+      } else {
+        strcpy(reply, "off");
+      }
+    } else {
+      strcpy(reply, "Can't find GPS");
+    }
+    return true;
+  }
+#endif
+
+  return false;
+}
+#endif
 
 void MyMesh::checkCLIRescueCmd() {
   int len = strlen(cli_command);
