@@ -25,6 +25,7 @@
 #include "DataStore.h"
 #include "NodePrefs.h"
 #include "SensorSubscriptions.h"
+#include "PushReceiverTags.h"
 
 #ifndef REQ_TYPE_SUBSCRIBE
   #define REQ_TYPE_SUBSCRIBE      0x08   // telemetry push subscriptions (simple_sensor protocol)
@@ -305,6 +306,9 @@ private:
 #if SENSOR_SUBSCRIPTIONS
   SensorSubscriptions subscriptions;
   uint32_t last_subs_check;
+#endif
+#if TELEMETRY_PUSH_RECEIVER
+  PushReceiverTags push_tags;
 #endif
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];

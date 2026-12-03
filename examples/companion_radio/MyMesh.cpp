@@ -784,6 +784,21 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
     } else {
       handled = false;
     }
+#if TELEMETRY_PUSH_RECEIVER
+    // telemetry push from a node we subscribed to: [push_tag:4][timestamp:4][LPP...]
+    // Also hand it to the app as a regular telemetry response, same as a polled reply.
+    if (!handled && len > 8 && push_tags.matches(contact.id.pub_key, tag)) {
+      int i = 0;
+      out_frame[i++] = PUSH_CODE_TELEMETRY_RESPONSE;
+      out_frame[i++] = 0; // reserved
+      memcpy(&out_frame[i], contact.id.pub_key, 6);
+      i += 6; // pub_key_prefix
+      memcpy(&out_frame[i], &data[8], len - 8);   // LPP (push timestamp dropped)
+      i += (len - 8);
+      _serial->writeFrame(out_frame, i);
+      // ...and still send the raw push below, for clients that handle pushes themselves
+    }
+#endif
     if (!handled) {   // let the app know about unknown/unhandled responses (eg. push telemetry packets)
       int i = 0;
       out_frame[i++] = PUSH_CODE_BINARY_RESPONSE;
@@ -1020,6 +1035,9 @@ void MyMesh::begin() {
   bootstrapRTCfromContacts();
   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
+#if TELEMETRY_PUSH_RECEIVER
+  push_tags.load(_store->getPrimaryFS());
+#endif
 #if SENSOR_SUBSCRIPTIONS
   subscriptions.load(_store->getPrimaryFS());
   last_subs_check = 0;
@@ -1763,6 +1781,20 @@ void MyMesh::handleCmdFrame(size_t len) {
       } else {
         clearPendingReqs();
         pending_req = tag; // match this in onContactResponse()
+#if TELEMETRY_PUSH_RECEIVER
+        // remember push tags of subscriptions made through us, so pushes can be passed
+        // to the app as telemetry responses. Format: [0x08][push_tag:4]... / [0x09]
+        uint8_t req_len = len - (1 + PUB_KEY_SIZE);
+        bool changed = false;
+        if (req_data[0] == REQ_TYPE_SUBSCRIBE && req_len >= 5) {
+          uint32_t push_tag;
+          memcpy(&push_tag, &req_data[1], 4);
+          changed = push_tags.put(recipient->id.pub_key, push_tag);
+        } else if (req_data[0] == REQ_TYPE_UNSUBSCRIBE) {
+          changed = push_tags.remove(recipient->id.pub_key);
+        }
+        if (changed) push_tags.save(_store->getPrimaryFS());
+#endif
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &tag, 4);
