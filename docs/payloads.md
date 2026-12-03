@@ -157,10 +157,12 @@ Gets information about the node, possibly including the following:
 | timestamp      | 4            | sender time (unix timestamp) |
 | req type       | 1            | 0x08 (request sub type)      |
 | push tag       | 4            | 32-bit tag to be used in telemetry push _REPLY payloads  |
-| timeout secs   | 2            | subscription timeout (seconds)   |
+| timeout secs   | 2            | subscription timeout (seconds); 0xFFFF = no expiry, until unsubscribed   |
 | reserved       | 1            | should be zero   |
 | min deltas len | 1            | byte length of LPP encoded min_deltas   |
 | min deltas     | (variable)   | LPP encoded min_deltas   |
+
+Companion builds with `SENSOR_SUBSCRIPTIONS` also accept a GPS entry in min deltas: channel, type 136 (GPS), then a 2-byte big-endian distance in meters. A push is sent once the reported position has moved further than that from the position in the last push. These builds accept up to 32 bytes of min deltas (simple_sensor accepts 14).
 
 #### Unsubscribe from Telemetry push - (Sensor nodes)
 
