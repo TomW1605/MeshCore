@@ -150,6 +150,9 @@ public:
   // has changed. Returns the number of subscribers it was sent to.
   int pushTelemetryNow();
   int getActiveSubscriberCount();
+  // recent pushes for the screen; k = 0 is the newest
+  int getPushLogCount() const { return push_log_count; }
+  bool getPushLogEntry(int k, uint32_t& time, const char*& why) const;
 #endif
 
 protected:
@@ -309,6 +312,25 @@ private:
 #if SENSOR_SUBSCRIPTIONS
   SensorSubscriptions subscriptions;
   uint32_t last_subs_check;
+  // what triggered recent pushes, for tuning watch deltas ('push log' / 'push stats' commands)
+  #define PUSH_LOG_SIZE    8
+  #define PUSH_STATS_SIZE  12
+  struct PushLogEntry { uint32_t time; char why[48]; };
+  struct PushStat { uint8_t channel, type; uint16_t count; };   // type 0 + channel 0/1 = first/button
+  PushLogEntry push_log[PUSH_LOG_SIZE];
+  uint8_t push_log_next, push_log_count;
+  PushStat push_stats[PUSH_STATS_SIZE];
+  uint32_t push_stats_since;
+  void recordPush(const SensorSubscription& s, const char* why, uint16_t trig_mask, bool force);
+  void countPush(uint8_t channel, uint8_t type);
+  #define PUSH_WATCH_OFF_FILE "/pushwatch_off"
+  #ifndef PUSH_WATCH_CHANNEL
+    #define PUSH_WATCH_CHANNEL "pushes"   // channel (added in the app) that 'push watch' notes show up in
+  #endif
+  bool push_watch;     // show every push as a local-only channel message (on unless 'push watch off', kept over reboots)
+  void savePushWatch();
+  int findPushWatchChannel();
+  void showPushWatchNote(const char* text);
 #endif
 #if CLOCK_SAVE_SECS
   unsigned long next_clock_save;   // millis

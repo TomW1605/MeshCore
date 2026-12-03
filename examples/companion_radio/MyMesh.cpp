@@ -1050,6 +1050,10 @@ void MyMesh::begin() {
 #if SENSOR_SUBSCRIPTIONS
   subscriptions.load(_store->getPrimaryFS());
   last_subs_check = 0;
+  push_log_next = push_log_count = 0;
+  memset(push_stats, 0, sizeof(push_stats));
+  push_stats_since = 0;
+  push_watch = !_store->getPrimaryFS()->exists(PUSH_WATCH_OFF_FILE);   // on unless turned off
   // we may have moved while powered off, so don't trust stored paths to subscribers:
   // first pushes flood, and the replies they trigger re-learn the paths
   for (int i = 0; i < subscriptions.capacity(); i++) {
@@ -2417,6 +2421,72 @@ bool MyMesh::handleExtraCommand(const char* command, uint32_t sender_timestamp, 
     strcpy(reply, sensors.setSettingValue(key, value) ? "ok" : "can't find custom var");
     return true;
   }
+#if SENSOR_SUBSCRIPTIONS
+  if (strcmp(command, "push log") == 0) {   // newest first: "HH:MM what"
+    if (push_log_count == 0) {
+      strcpy(reply, "no pushes yet");
+      return true;
+    }
+    char* dp = reply;
+    *dp = 0;
+    for (int k = 0; k < push_log_count; k++) {
+      const PushLogEntry& e = push_log[(push_log_next + PUSH_LOG_SIZE - 1 - k) % PUSH_LOG_SIZE];
+      DateTime dt(e.time + (int32_t)_prefs.tz_offset * 3600);
+      char line[52];
+      snprintf(line, sizeof(line), "%s%02d:%02d %s", k ? "\n" : "", dt.hour(), dt.minute(), e.why);
+      if ((dp - reply) + strlen(line) > 140) break;   // keep within one reply
+      strcpy(dp, line);
+      dp = strchr(dp, 0);
+    }
+    return true;
+  }
+  if (strcmp(command, "push stats") == 0) {   // pushes per trigger since boot / 'push stats reset'
+    if (push_stats_since == 0) {
+      strcpy(reply, "no pushes yet");
+      return true;
+    }
+    uint32_t mins = (getRTCClock()->getCurrentTime() - push_stats_since) / 60;
+    char* dp = reply;
+    sprintf(dp, "last %luh%02lum", (unsigned long)(mins / 60), (unsigned long)(mins % 60));
+    dp = strchr(dp, 0);
+    for (int i = 0; i < PUSH_STATS_SIZE && push_stats[i].count; i++) {
+      const PushStat& st = push_stats[i];
+      char item[24];
+      if (st.type == 0) {
+        snprintf(item, sizeof(item), "\n%s: %u", st.channel ? "button" : "first", st.count);
+      } else {
+        snprintf(item, sizeof(item), "\n%s%d: %u", SensorSubscriptions::typeName(st.type), st.channel, st.count);
+      }
+      if ((dp - reply) + strlen(item) > 140) break;
+      strcpy(dp, item);
+      dp = strchr(dp, 0);
+    }
+    return true;
+  }
+  if (memcmp(command, "push watch", 10) == 0 && (command[10] == 0 || command[10] == ' ')) {
+    if (strcmp(&command[10], " off") == 0) {
+      push_watch = false;
+      savePushWatch();
+      strcpy(reply, "OK - push watch off ('push watch' to turn it back on)");
+    } else {
+      push_watch = true;
+      savePushWatch();
+      if (findPushWatchChannel() < 0) {
+        strcpy(reply, "OK - push watch on, but add a channel named '" PUSH_WATCH_CHANNEL "' in the app to see it (any key, never sent)");
+      } else {
+        strcpy(reply, "OK - push watch on, pushes show in the '" PUSH_WATCH_CHANNEL "' channel");
+      }
+    }
+    return true;
+  }
+  if (strcmp(command, "push stats reset") == 0) {
+    memset(push_stats, 0, sizeof(push_stats));
+    push_stats_since = 0;
+    push_log_next = push_log_count = 0;
+    strcpy(reply, "OK");
+    return true;
+  }
+#endif
   if (memcmp(command, "sensor list", 11) == 0) {
     int start = strlen(command) > 11 ? atoi(&command[12]) : 0;
     int end = sensors.getNumSettings();
@@ -2915,10 +2985,115 @@ int MyMesh::pushToSubscribers(bool force) {
                                            why, sizeof(why), &trig_mask)) continue;
 
     sendTelemetryPush(*contact, s->push_tag);
+    recordPush(*s, why, trig_mask, force);
+    if (push_watch) {
+      char note[100];
+      snprintf(note, sizeof(note), "%s -> %s (%s, %d B)", why, contact->name,
+               contact->out_path_len == OUT_PATH_UNKNOWN ? "flood" : "direct", 8 + telemetry.getSize());
+      showPushWatchNote(note);
+    }
     sent++;
     if (contact->out_path_len == OUT_PATH_UNKNOWN) probeSubscriberPath(*contact, *s);
   }
   return sent;
+}
+
+// 'push watch off' is remembered as a file, so the watch is on by default and stays off over reboots
+void MyMesh::savePushWatch() {
+  FILESYSTEM* fs = _store->getPrimaryFS();
+  if (push_watch) {
+    if (fs->exists(PUSH_WATCH_OFF_FILE)) fs->remove(PUSH_WATCH_OFF_FILE);
+    return;
+  }
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  File f = fs->open(PUSH_WATCH_OFF_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = fs->open(PUSH_WATCH_OFF_FILE, "w");
+#else
+  File f = fs->open(PUSH_WATCH_OFF_FILE, "w", true);
+#endif
+  if (f) {
+    f.write((const uint8_t*)"off", 3);
+    f.close();
+  }
+}
+
+int MyMesh::findPushWatchChannel() {
+  for (int i = 0; i < MAX_GROUP_CHANNELS; i++) {
+    ChannelDetails ch;
+    if (getChannel(i, ch) && strcasecmp(ch.name, PUSH_WATCH_CHANNEL) == 0) return i;
+  }
+  return -1;
+}
+
+// Shows a note in the app as if it arrived on the PUSH_WATCH_CHANNEL channel. It's only handed
+// to the app over BLE, never transmitted, so it costs no airtime.
+void MyMesh::showPushWatchNote(const char* text) {
+  int channel_idx = findPushWatchChannel();
+  if (channel_idx < 0) return;
+
+  int i = 0;
+  if (app_target_ver >= 3) {
+    out_frame[i++] = RESP_CODE_CHANNEL_MSG_RECV_V3;
+    out_frame[i++] = 0;   // SNR
+    out_frame[i++] = 0;   // reserved1
+    out_frame[i++] = 0;   // reserved2
+  } else {
+    out_frame[i++] = RESP_CODE_CHANNEL_MSG_RECV;
+  }
+  out_frame[i++] = channel_idx;
+  out_frame[i++] = 0xFF;   // path_len: not a flood message
+  out_frame[i++] = TXT_TYPE_PLAIN;
+  uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+  memcpy(&out_frame[i], &timestamp, 4);
+  i += 4;
+  int n = snprintf((char*)&out_frame[i], MAX_FRAME_SIZE - i, "%s: %s", _prefs.node_name, text);
+  if (n > MAX_FRAME_SIZE - i - 1) n = MAX_FRAME_SIZE - i - 1;
+  i += n;
+  addToOfflineQueue(out_frame, i);
+
+  uint8_t frame[1];
+  frame[0] = PUSH_CODE_MSG_WAITING;   // tell the app to fetch it
+  _serial->writeFrame(frame, 1);
+}
+
+bool MyMesh::getPushLogEntry(int k, uint32_t& time, const char*& why) const {
+  if (k < 0 || k >= push_log_count) return false;
+  const PushLogEntry& e = push_log[(push_log_next + PUSH_LOG_SIZE - 1 - k) % PUSH_LOG_SIZE];
+  time = e.time;
+  why = e.why;
+  return true;
+}
+
+void MyMesh::countPush(uint8_t channel, uint8_t type) {
+  for (int i = 0; i < PUSH_STATS_SIZE; i++) {
+    PushStat& st = push_stats[i];
+    if (st.count == 0) { st.channel = channel; st.type = type; }   // first free slot
+    if (st.channel == channel && st.type == type) {
+      if (st.count < 0xFFFF) st.count++;
+      return;
+    }
+  }
+}
+
+void MyMesh::recordPush(const SensorSubscription& s, const char* why, uint16_t trig_mask, bool force) {
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (push_stats_since == 0) push_stats_since = now;
+
+  PushLogEntry& e = push_log[push_log_next];
+  e.time = now;
+  StrHelper::strncpy(e.why, why, sizeof(e.why));
+  push_log_next = (push_log_next + 1) % PUSH_LOG_SIZE;
+  if (push_log_count < PUSH_LOG_SIZE) push_log_count++;
+
+  if (trig_mask == 0) {   // forced (button / 'push now'), or the first push after boot/subscribe
+    countPush(force ? 1 : 0, 0);
+  } else {
+    for (int n = 0; n < 16; n++) {
+      uint8_t ch, t;
+      if ((trig_mask & (1 << n)) && SensorSubscriptions::watchEntry(s, n, ch, t)) countPush(ch, t);
+    }
+  }
 }
 
 int MyMesh::pushTelemetryNow() {
