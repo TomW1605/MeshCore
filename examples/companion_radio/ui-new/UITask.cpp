@@ -145,6 +145,91 @@ static void readLocalSensors(CayenneLPP& lpp) {
 #endif
 }
 
+#if UI_SENSOR_HISTORY
+#ifndef UI_HISTORY_SECS
+  #define UI_HISTORY_SECS   120   // one sample every 2 min ...
+#endif
+#ifndef UI_HISTORY_SIZE
+  #define UI_HISTORY_SIZE   120   // ... and 120 kept (4h; the graph shows as many as fit across)
+#endif
+#define UI_HISTORY_MAX_SERIES  8
+
+// Single-value readings over time for the history graphs (long press on the sensors page).
+// RAM only: starts empty after a reboot.
+class SensorHistory {
+public:
+  struct Series { uint8_t channel, type; float v[UI_HISTORY_SIZE]; };
+  Series series[UI_HISTORY_MAX_SERIES];
+  int num_series = 0;
+  int head = 0;      // next slot to write
+  int count = 0;     // samples taken so far (up to UI_HISTORY_SIZE)
+  unsigned long next_sample = 15000;   // first one shortly after boot, once sensors are up
+
+  static bool readValue(LPPReader& r, uint8_t type, float& v) {
+    switch (type) {
+      case LPP_VOLTAGE: return r.readVoltage(v);
+      case LPP_CURRENT: return r.readCurrent(v);
+      case LPP_TEMPERATURE: return r.readTemperature(v);
+      case LPP_RELATIVE_HUMIDITY: return r.readRelativeHumidity(v);
+      case LPP_BAROMETRIC_PRESSURE: return r.readPressure(v);
+      case LPP_ALTITUDE: return r.readAltitude(v);
+      case LPP_POWER: return r.readPower(v);
+      default: r.skipData(type); return false;   // multi-value (eg. GPS) or not graphable
+    }
+  }
+
+  void poll() {
+    if ((long)(millis() - next_sample) < 0) return;
+    next_sample = millis() + UI_HISTORY_SECS * 1000UL;
+
+    CayenneLPP lpp(200);
+    readLocalSensors(lpp);
+    for (int i = 0; i < num_series; i++) series[i].v[head] = NAN;   // missing unless read below
+    LPPReader r(lpp.getBuffer(), lpp.getSize());
+    uint8_t channel, type;
+    while (r.readHeader(channel, type)) {
+      float v;
+      if (!readValue(r, type, v)) continue;
+      Series* s = NULL;
+      for (int i = 0; i < num_series; i++) {
+        if (series[i].channel == channel && series[i].type == type) { s = &series[i]; break; }
+      }
+      if (s == NULL && num_series < UI_HISTORY_MAX_SERIES) {   // new sensor: no history before now
+        s = &series[num_series++];
+        s->channel = channel;
+        s->type = type;
+        for (int i = 0; i < UI_HISTORY_SIZE; i++) s->v[i] = NAN;
+      }
+      if (s) s->v[head] = v;
+    }
+    head = (head + 1) % UI_HISTORY_SIZE;
+    if (count < UI_HISTORY_SIZE) count++;
+  }
+
+  float get(int idx, int age) const {   // age 0 = newest sample
+    return series[idx].v[(head + UI_HISTORY_SIZE - 1 - age) % UI_HISTORY_SIZE];
+  }
+
+  static void label(uint8_t channel, uint8_t type, char* name, const char*& unit, float& min_span) {
+    const char* n = "unk";
+    unit = ""; min_span = 1.0f;
+    switch (type) {
+      case LPP_VOLTAGE: n = channel == TELEM_CHANNEL_SELF ? "battery" : "voltage"; unit = "V"; min_span = 0.1f; break;
+      case LPP_CURRENT: n = "current"; unit = "A"; min_span = 0.01f; break;
+      case LPP_TEMPERATURE: n = channel == TELEM_CHANNEL_SELF ? "mcu temp" : "temperature"; unit = "C"; min_span = 1.0f; break;
+      case LPP_RELATIVE_HUMIDITY: n = "humidity"; unit = "%"; min_span = 2.0f; break;
+      case LPP_BAROMETRIC_PRESSURE: n = "pressure"; unit = "hPa"; min_span = 1.0f; break;
+      case LPP_ALTITUDE: n = "altitude"; unit = "m"; min_span = 5.0f; break;
+      case LPP_POWER: n = "power"; unit = "W"; min_span = 0.1f; break;
+    }
+    if (channel == TELEM_CHANNEL_SELF) strcpy(name, n);
+    else sprintf(name, "ext %s", n);
+  }
+};
+
+static SensorHistory sensor_history;
+#endif
+
 class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
@@ -256,6 +341,104 @@ class HomeScreen : public UIScreen {
   bool sensors_scroll = false;
   int sensors_scroll_offset = 0;
   int next_sensors_refresh = 0;
+#if UI_SENSOR_HISTORY
+  bool history_mode = false;   // showing the history graphs instead of the pages
+  int hist_idx = 0;
+
+  static void fmtValue(char* buf, float v, float span) {
+    if (span < 1.0f) sprintf(buf, "%.2f", v);
+    else if (span < 20.0f) sprintf(buf, "%.1f", v);
+    else sprintf(buf, "%.0f", v);
+  }
+
+  int renderHistory(DisplayDriver& display) {
+    const SensorHistory& h = sensor_history;
+    char name[32], buf[24], lo_s[16], hi_s[16];
+    display.setTextSize(1);
+    if (h.num_series == 0) {
+      display.setColor(UIColor::primary_txt);
+      display.drawTextCentered(display.width() / 2, 16, "Sensor history");
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 34, "first sample soon");
+      return 5000;
+    }
+    if (hist_idx >= h.num_series) hist_idx = 0;
+    const SensorHistory::Series& sr = h.series[hist_idx];
+    const char* unit;
+    float min_span;
+    SensorHistory::label(sr.channel, sr.type, name, unit, min_span);
+
+    const int GT = 27, GB = 66;   // graph top/bottom (body coords: under the title row, to the bottom)
+    // the plot width depends on the label width, which depends on the range: take the range
+    // over everything kept first, then again over just what fits across
+    int W = display.width();
+    int n = h.count;
+    float lo = 0, hi = 0, last = NAN;
+    for (int pass = 0; pass < 2; pass++) {
+      bool any = false;
+      for (int a = 0; a < n; a++) {
+        float v = h.get(hist_idx, a);
+        if (isnan(v)) continue;
+        if (isnan(last)) last = v;
+        if (!any || v < lo) lo = v;
+        if (!any || v > hi) hi = v;
+        any = true;
+      }
+      if (!any) break;
+      if (hi - lo < min_span) { float mid = (hi + lo) / 2; lo = mid - min_span / 2; hi = mid + min_span / 2; }
+      fmtValue(lo_s, lo, hi - lo);
+      fmtValue(hi_s, hi, hi - lo);
+      int lw = display.getTextWidth(lo_s);
+      if (display.getTextWidth(hi_s) > lw) lw = display.getTextWidth(hi_s);
+      if (display.getTextWidth("00h") > lw) lw = display.getTextWidth("00h");
+      W = display.width() - (lw + 3);
+      if (n <= W) break;
+      n = W;   // only the newest W samples are drawn: range over those
+      last = NAN;
+    }
+
+    // title row: name + latest value
+    display.setColor(UIColor::secondary_txt);
+    display.drawTextLeftAlign(0, 16, name);
+    display.setColor(UIColor::primary_txt);
+    if (isnan(last)) strcpy(buf, "--");
+    else { fmtValue(buf, last, min_span); strcat(buf, unit); }
+    display.drawTextRightAlign(display.width() - 1, 16, buf);
+
+    if (isnan(last)) {
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 40, "no readings yet");
+      return 5000;
+    }
+
+    int x0 = display.width() - W;
+    // axis labels: max, time span, min
+    display.setColor(UIColor::secondary_txt);
+    display.drawTextLeftAlign(0, GT, hi_s);
+    display.drawTextLeftAlign(0, GB - 7, lo_s);
+    unsigned long mins = (unsigned long)n * UI_HISTORY_SECS / 60;
+    if (mins < 120) sprintf(buf, "%lum", mins); else sprintf(buf, "%luh", mins / 60);
+    display.drawTextLeftAlign(0, (GT + GB) / 2 - 4, buf);
+    display.fillRect(x0 - 2, GT, 1, GB - GT + 1);   // axis
+
+    // the line, newest at the right edge; vertical runs join neighbouring samples
+    display.setColor(UIColor::corp_blue);
+    int prev_y = -1;
+    for (int a = n - 1; a >= 0; a--) {
+      float v = h.get(hist_idx, a);
+      if (isnan(v)) { prev_y = -1; continue; }
+      int y = GB - (int)((v - lo) / (hi - lo) * (GB - GT) + 0.5f);
+      if (y < GT) y = GT;
+      if (y > GB) y = GB;
+      int x = display.width() - 1 - a;
+      int y1 = y, y2 = y;
+      if (prev_y >= 0) { if (prev_y < y1) y1 = prev_y; if (prev_y > y2) y2 = prev_y; }
+      display.fillRect(x, y1, 1, y2 - y1 + 1);
+      prev_y = y;
+    }
+    return 5000;
+  }
+#endif
 
   void refresh_sensors() {
     if (millis() > next_sensors_refresh) {
@@ -335,6 +518,9 @@ public:
     // no battery on this device: page number + clock on the right instead (and no page dots)
     char right[20], pg[10];
     sprintf(pg, "%d/%d", _page + 1, (int)HomePage::Count);
+#if UI_SENSOR_HISTORY
+    if (history_mode) sprintf(pg, "h%d/%d", hist_idx + 1, sensor_history.num_series);
+#endif
     uint32_t now = _rtc->getCurrentTime();
     if (now < 1700000000) {   // clock not set yet
       sprintf(right, "%s --:--", pg);
@@ -377,6 +563,9 @@ public:
 
 #endif
 
+#if UI_SENSOR_HISTORY
+    if (history_mode) return renderHistory(display);
+#endif
     if (_page == HomePage::FIRST) {
       display.setColor(UIColor::primary_txt);
       #ifdef ENABLE_WIFI_INTERFACE
@@ -728,6 +917,29 @@ public:
   }
 
   bool handleInput(char c) override {
+#if UI_SENSOR_HISTORY
+    if (history_mode) {   // click: next sensor, double click: previous, long press: back to the sensors page
+      int n = sensor_history.num_series;
+      if (c == KEY_ENTER) {
+        history_mode = false;
+        return true;
+      }
+      if (n > 0 && (c == KEY_NEXT || c == KEY_RIGHT)) {
+        hist_idx = (hist_idx + 1) % n;
+        return true;
+      }
+      if (n > 0 && (c == KEY_PREV || c == KEY_LEFT)) {
+        hist_idx = (hist_idx + n - 1) % n;
+        return true;
+      }
+      return false;
+    }
+    if (c == KEY_ENTER && _page == HomePage::SENSORS) {
+      history_mode = true;
+      hist_idx = 0;
+      return true;
+    }
+#endif
     if (c == KEY_LEFT || c == KEY_PREV) {
       _page = (_page + HomePage::Count - 1) % HomePage::Count;
       return true;
@@ -1203,6 +1415,9 @@ void UITask::loop() {
   if (buzzer.isPlaying())  buzzer.loop();
 #endif
 
+#if UI_SENSOR_HISTORY
+  sensor_history.poll();   // keeps sampling while the screen is off
+#endif
   if (curr) curr->poll();
 
   if (_display != NULL && _display->isOn()) {
