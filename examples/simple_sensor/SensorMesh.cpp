@@ -42,8 +42,12 @@
   #define TXT_ACK_DELAY     200
 #endif
 
-#ifndef SENSOR_READ_INTERVAL_SECS
+#ifndef SENSOR_READ_INTERVAL_SECS       // read + check subscriber deltas + record history/alerts
   #define SENSOR_READ_INTERVAL_SECS  60
+#endif
+
+#ifndef SENSOR_LOCAL_READ_SECS          // extra reads in between, for the local display only
+  #define SENSOR_LOCAL_READ_SECS  SENSOR_READ_INTERVAL_SECS
 #endif
 
 /* ------------------------------ Code -------------------------------- */
@@ -101,11 +105,11 @@ static float findTelemValue(const uint8_t* buf, uint8_t size, uint8_t channel, u
 
 /* ------------------ end Cayenne LPP helpers ----------------------*/
 
-bool SensorMesh::telemHasChanged(ClientInfo* c) {
+bool SensorMesh::telemHasChanged(ClientInfo* c, bool force) {
   auto buf = telemetry.getBuffer();
   uint8_t size = telemetry.getSize();
   uint8_t i = 0;
-  bool changed = false;
+  bool changed = force;   // forced: treat as changed, but still snapshot below
 
   while (i + 2 < c->extra.sensor.min_deltas_len) {
     uint8_t ch = c->extra.sensor.min_deltas[i];    // Get channel #
@@ -150,13 +154,13 @@ uint8_t SensorMesh::handleRequest(ClientInfo* from, uint32_t sender_timestamp, u
 
     telemetry.reset();
     telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
-    // query other sensors -- target specific
-    sensors.querySensors(0xFF & perm_mask, telemetry);  // allow all telemetry permissions for admin or guest
-    // TODO: let requester know permissions they have:  telemetry.addPresence(TELEM_CHANNEL_SELF, perms);
     float temperature = board.getMCUTemperature();
     if (!isnan(temperature)) {   // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
       telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature);    // Built-in MCU Temperature
     }
+    // query other sensors -- target specific (on-board first, then external)
+    sensors.querySensors(0xFF & perm_mask, telemetry);  // allow all telemetry permissions for admin or guest
+    // TODO: let requester know permissions they have:  telemetry.addPresence(TELEM_CHANNEL_SELF, perms);
 
     uint8_t tlen = telemetry.getSize();
     memcpy(&reply_data[4], telemetry.getBuffer(), tlen);
@@ -225,7 +229,8 @@ uint8_t SensorMesh::handleRequest(ClientInfo* from, uint32_t sender_timestamp, u
     uint8_t reply_len;
     if (r && min_deltas_len >= 3 && min_deltas_len <= sizeof(from->extra.sensor.min_deltas)) {
       from->extra.sensor.scope_region_id = r->id;
-      from->extra.sensor.expiry_timestamp = getRTCClock()->getCurrentTime() + timeout_secs;
+      from->extra.sensor.expiry_timestamp = timeout_secs == 0xFFFF ? 0xFFFFFFFF   // 0xFFFF = until unsubscribed
+                                              : getRTCClock()->getCurrentTime() + timeout_secs;
       from->extra.sensor.min_deltas_len = min_deltas_len;
       memcpy(from->extra.sensor.min_deltas, &payload[8], min_deltas_len);
       // reply with actual expiry seconds (we could modify/impose restriction)
@@ -789,11 +794,12 @@ SensorMesh::SensorMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::Millise
 {
   next_local_advert = next_flood_advert = 0;
   dirty_contacts_expiry = 0;
-  last_read_time = 0;
+  last_read_time = last_local_read_time = 0;
   num_alert_tasks = 0;
   set_radio_at = revert_radio_at = 0;
   recv_pkt_region = NULL;
   region_load_active = false;
+  last_reading_len = 0;
 
   // defaults
   _prefs.airtime_factor = 1.0;
@@ -983,6 +989,73 @@ void SensorMesh::formatPacketStatsReply(char *reply) {
                                        getNumRecvFlood(), getNumRecvDirect());
 }
 
+void SensorMesh::readSensors() {
+  telemetry.reset();
+  telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+  float temperature = board.getMCUTemperature();
+  if (!isnan(temperature)) {   // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
+    telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature);    // Built-in MCU Temperature
+  }
+  // query other sensors -- target specific (on-board first, then external)
+  sensors.querySensors(0xFF, telemetry);  // allow all telemetry permissions
+
+  // keep a copy for display; 'telemetry' is reused when answering requests
+  last_reading_len = telemetry.getSize();
+  memcpy(last_reading, telemetry.getBuffer(), last_reading_len);
+}
+
+// Send the current 'telemetry' to active subscribers. If force is false, only to those
+// whose watched values changed by more than their min deltas. Returns number sent.
+int SensorMesh::pushToSubscribers(bool force) {
+  uint32_t curr = getRTCClock()->getCurrentTime();
+  int sent = 0;
+  for (int i = 0; i < acl.getNumClients(); i++) {
+    auto c = acl.getClientByIdx(i);
+    if (c->permissions == 0 || c->extra.sensor.scope_region_id == 0 || c->extra.sensor.min_deltas_len == 0) continue;  // skip deleted entries, or Not subscribed to deltas
+    RegionEntry* r = region_map.findById(c->extra.sensor.scope_region_id);
+    if (r == NULL) continue;   // unknown region scope
+    if (curr > c->extra.sensor.expiry_timestamp) continue;  // subscription now expired
+    if (!telemHasChanged(c, force)) continue;
+
+    TransportKey scope;
+    if (region_map.getTransportKeysFor(*r, &scope, 1) > 0) {
+      uint8_t tlen = telemetry.getSize();
+      memcpy(reply_data, &c->extra.sensor.push_tag, 4);
+      uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+      memcpy(&reply_data[4], &timestamp, 4);
+      memcpy(&reply_data[8], telemetry.getBuffer(), tlen);
+
+      mesh::Packet* reply = createDatagram(PAYLOAD_TYPE_RESPONSE, c->id, c->shared_secret, reply_data, 8 + tlen);
+      if (reply) {
+        if (c->out_path_len != OUT_PATH_UNKNOWN) {  // we have an out_path, so send DIRECT
+          sendDirect(reply, c->out_path, c->out_path_len, 0);
+        } else {
+          sendFloodScoped(scope, reply, 0, _prefs.path_hash_mode + 1);
+        }
+        sent++;
+      }
+    }
+  }
+  return sent;
+}
+
+int SensorMesh::pushTelemetryNow() {
+  readSensors();
+  return pushToSubscribers(true);
+}
+
+int SensorMesh::getActiveSubscriberCount() {
+  uint32_t curr = getRTCClock()->getCurrentTime();
+  int n = 0;
+  for (int i = 0; i < acl.getNumClients(); i++) {
+    auto c = acl.getClientByIdx(i);
+    if (c->permissions == 0 || c->extra.sensor.scope_region_id == 0 || c->extra.sensor.min_deltas_len == 0) continue;
+    if (curr > c->extra.sensor.expiry_timestamp) continue;
+    n++;
+  }
+  return n;
+}
+
 float SensorMesh::getTelemValue(uint8_t channel, uint8_t type) {
   return findTelemValue(telemetry.getBuffer(), telemetry.getSize(), channel, type, 0.0f);
 }
@@ -1029,47 +1102,15 @@ void SensorMesh::loop() {
 
   uint32_t curr = getRTCClock()->getCurrentTime();
   if (curr >= last_read_time + SENSOR_READ_INTERVAL_SECS) {
-    telemetry.reset();
-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
-    // query other sensors -- target specific
-    sensors.querySensors(0xFF, telemetry);  // allow all telemetry permissions
-  	// This MCU temperature will be overridden by external sensors (if any)
-    float temperature = board.getMCUTemperature();
-    if (!isnan(temperature)) {   // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
-      telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature);    // Built-in MCU Temperature
-    }
-
-    // compare with previous telemetry, check if any deltas are greater than subscriber minimums
-    for (int i = 0; i < acl.getNumClients(); i++) {
-      auto c = acl.getClientByIdx(i);
-      if (c->permissions == 0 || c->extra.sensor.scope_region_id == 0 || c->extra.sensor.min_deltas_len == 0) continue;  // skip deleted entries, or Not subscribed to deltas
-      RegionEntry* r = region_map.findById(c->extra.sensor.scope_region_id);
-      if (r == NULL) continue;   // unknown region scope
-      if (curr > c->extra.sensor.expiry_timestamp) continue;  // subscription now expired
-      if (telemHasChanged(c)) {
-        TransportKey scope;
-        if (region_map.getTransportKeysFor(*r, &scope, 1) > 0) {
-          uint8_t tlen = telemetry.getSize();
-          memcpy(reply_data, &c->extra.sensor.push_tag, 4);
-          uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
-          memcpy(&reply_data[4], &timestamp, 4);
-          memcpy(&reply_data[8], telemetry.getBuffer(), tlen);
-
-          mesh::Packet* reply = createDatagram(PAYLOAD_TYPE_RESPONSE, c->id, c->shared_secret, reply_data, 8 + tlen);
-          if (reply) {
-            if (c->out_path_len != OUT_PATH_UNKNOWN) {  // we have an out_path, so send DIRECT
-              sendDirect(reply, c->out_path, c->out_path_len, 0);
-            } else {
-              sendFloodScoped(scope, reply, 0, _prefs.path_hash_mode + 1);
-            }
-          }
-        }
-      }
-    }
+    readSensors();
+    pushToSubscribers(false);   // only to subscribers whose watched values changed enough
 
     onSensorDataRead();
 
-    last_read_time = curr;
+    last_read_time = last_local_read_time = curr;
+  } else if (curr >= last_local_read_time + SENSOR_LOCAL_READ_SECS) {
+    readSensors();   // refresh display values only; no pushes, history or alerts
+    last_local_read_time = curr;
   }
 
   // check the alert send queue

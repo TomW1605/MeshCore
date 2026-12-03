@@ -84,6 +84,13 @@ public:
 
   float getTelemValue(uint8_t channel, uint8_t type);
 
+  // Take a fresh reading and push it to every active subscriber, whether or not
+  // it has changed. Returns the number of subscribers it was sent to.
+  int pushTelemetryNow();
+  int getActiveSubscriberCount();
+  // Most recent periodic/forced reading (LPP encoded), for display.
+  const uint8_t* getLastReading(uint8_t& len) const { len = last_reading_len; return last_reading; }
+
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 
@@ -153,7 +160,7 @@ private:
   RegionEntry* recv_pkt_region;
   RegionEntry* load_stack[8];
   TransportKey default_scope;
-  uint32_t last_read_time;
+  uint32_t last_read_time, last_local_read_time;
   int matching_peer_indexes[MAX_SEARCH_RESULTS];
   int num_alert_tasks;
   Trigger* alert_tasks[MAX_CONCURRENT_ALERTS];
@@ -163,8 +170,12 @@ private:
   uint8_t pending_sf;
   uint8_t pending_cr;
   bool region_load_active;
+  uint8_t last_reading[MAX_PACKET_PAYLOAD];
+  uint8_t last_reading_len;
 
-  bool telemHasChanged(ClientInfo* c);
+  bool telemHasChanged(ClientInfo* c, bool force = false);
+  void readSensors();
+  int pushToSubscribers(bool force);
   uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
   uint8_t handleRequest(ClientInfo* from, uint32_t sender_timestamp, uint8_t req_type, uint8_t* payload, size_t payload_len);
   mesh::Packet* createSelfAdvert();
