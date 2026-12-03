@@ -1035,7 +1035,13 @@ void MyMesh::begin() {
 
   resetContacts();
   _store->loadContacts(this);
+#if CLOCK_SAVE_SECS
+  uint32_t clock_before = getRTCClock()->getCurrentTime();   // may already be right (kept over a warm reset)
+#endif
   bootstrapRTCfromContacts();
+#if CLOCK_SAVE_SECS
+  restoreClock(clock_before);
+#endif
   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
 #if TELEMETRY_PUSH_RECEIVER
@@ -2734,6 +2740,13 @@ void MyMesh::loop() {
     dirty_contacts_expiry = 0;
   }
 
+#if CLOCK_SAVE_SECS
+  if (millisHasNowPassed(next_clock_save)) {
+    next_clock_save = futureMillis(CLOCK_SAVE_SECS * 1000UL);
+    saveClock();
+  }
+#endif
+
 #if SENSOR_SUBSCRIPTIONS
   uint32_t now = getRTCClock()->getCurrentTime();
   if (now >= last_subs_check + SENSOR_PUSH_CHECK_SECS || now < last_subs_check) {
@@ -2742,6 +2755,61 @@ void MyMesh::loop() {
   }
 #endif
 }
+
+#if CLOCK_SAVE_SECS
+// Keeps the clock over resets and power cuts on boards with no RTC chip: the time is saved to
+// flash every CLOCK_SAVE_SECS and restored at boot, so it's only out by however long the node
+// was off (until GPS or a 'clock sync' corrects it). The build time is used as a floor.
+#define CLOCK_FILENAME "/clock"
+
+static uint32_t buildTime() {
+  static uint32_t t = 0;
+  if (t == 0) t = DateTime(__DATE__, __TIME__).unixtime() - 86400;   // -1 day: __TIME__ is build-PC local time
+  return t;
+}
+
+void MyMesh::restoreClock(uint32_t before_bootstrap) {
+  uint32_t best = getRTCClock()->getCurrentTime();   // what bootstrapRTCfromContacts() picked
+  if (before_bootstrap > best) best = before_bootstrap;   // never go back in time at boot
+  if (buildTime() > best) best = buildTime();
+
+  FILESYSTEM* fs = _store->getPrimaryFS();
+  if (fs->exists(CLOCK_FILENAME)) {
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+    File f = fs->open(CLOCK_FILENAME, FILE_O_READ);
+#elif defined(RP2040_PLATFORM)
+    File f = fs->open(CLOCK_FILENAME, "r");
+#else
+    File f = fs->open(CLOCK_FILENAME, "r", false);
+#endif
+    uint32_t saved = 0;
+    if (f) {
+      if (f.read((uint8_t*)&saved, 4) == 4 && saved + 1 > best) best = saved + 1;
+      f.close();
+    }
+  }
+  if (best != getRTCClock()->getCurrentTime()) getRTCClock()->setCurrentTime(best);
+  next_clock_save = futureMillis(CLOCK_SAVE_SECS * 1000UL);
+}
+
+void MyMesh::saveClock() {
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (now < buildTime()) return;   // not a real time, don't overwrite a good one
+  FILESYSTEM* fs = _store->getPrimaryFS();
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  fs->remove(CLOCK_FILENAME);
+  File f = fs->open(CLOCK_FILENAME, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = fs->open(CLOCK_FILENAME, "w");
+#else
+  File f = fs->open(CLOCK_FILENAME, "w", true);
+#endif
+  if (f) {
+    f.write((const uint8_t*)&now, 4);
+    f.close();
+  }
+}
+#endif
 
 bool MyMesh::advert() {
   mesh::Packet* pkt;

@@ -310,6 +310,11 @@ private:
   SensorSubscriptions subscriptions;
   uint32_t last_subs_check;
 #endif
+#if CLOCK_SAVE_SECS
+  unsigned long next_clock_save;   // millis
+  void restoreClock(uint32_t before_bootstrap);
+  void saveClock();
+#endif
 #if TELEMETRY_PUSH_RECEIVER
   PushReceiverTags push_tags;
 #endif
