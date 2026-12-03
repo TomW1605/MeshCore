@@ -21,6 +21,19 @@
 #define LONG_PRESS_MILLIS   1200
 
 // Used both for recent adverts and discovered nodes
+// titles on the list pages instead of a popup when you land on them (needs the room that
+// UI_HEADER_CLOCK frees up by dropping the page dots)
+#ifndef UI_PAGE_TITLES
+  #define UI_PAGE_TITLES  UI_HEADER_CLOCK
+#endif
+#if UI_PAGE_TITLES
+  #define LIST_TOP     27   // first row, under the title
+  #define LIST_STEP    10
+#else
+  #define LIST_TOP     20
+  #define LIST_STEP    11
+#endif
+
 #ifndef UI_RECENT_LIST_SIZE
   #define UI_RECENT_LIST_SIZE 4
 #endif
@@ -85,6 +98,35 @@ public:
     }
   }
 };
+
+#if UI_HEADER_CLOCK
+// Draws through to another display with every y shifted, so page bodies laid out for the
+// page-dot header can use the space the dots used to take.
+class OffsetDisplay : public DisplayDriver {
+  DisplayDriver& _d;
+  int _dy;
+public:
+  OffsetDisplay(DisplayDriver& d, int dy) : DisplayDriver(d.width(), d.height()), _d(d), _dy(dy) { }
+  bool isOn() override { return _d.isOn(); }
+  bool isEink() override { return _d.isEink(); }
+  void turnOn() override { _d.turnOn(); }
+  void turnOff() override { _d.turnOff(); }
+  void clear() override { _d.clear(); }
+  void startFrame(ColorVal bkg) override { _d.startFrame(bkg); }
+  void setTextSize(int sz) override { _d.setTextSize(sz); }
+  void setColor(ColorVal c) override { _d.setColor(c); }
+  void setCursor(int x, int y) override { _d.setCursor(x, y + _dy); }
+  void print(const char* str) override { _d.print(str); }
+  void printWordWrap(const char* str, int max_width) override { _d.printWordWrap(str, max_width); }
+  void fillRect(int x, int y, int w, int h) override { _d.fillRect(x, y + _dy, w, h); }
+  void drawRect(int x, int y, int w, int h) override { _d.drawRect(x, y + _dy, w, h); }
+  void drawXbm(int x, int y, const uint8_t* bits, int w, int h) override { _d.drawXbm(x, y + _dy, bits, w, h); }
+  uint16_t getTextWidth(const char* str) override { return _d.getTextWidth(str); }
+  void endFrame() override { _d.endFrame(); }
+};
+
+#define HEADER_BODY_SHIFT  (-3)   // page bodies start 3px under the header instead of under the dots
+#endif
 
 // what the sensors page (and its history) shows: board voltage, the sensors, and with
 // UI_SENSORS_SHOW_INTERNAL the MCU temperature (GPS has its own page then)
@@ -282,6 +324,28 @@ public:
     display.setColor(UIColor::title_txt);
     char filtered_name[sizeof(_node_prefs->node_name)];
     display.translateUTF8ToBlocks(filtered_name, _node_prefs->node_name, sizeof(filtered_name));
+#if UI_HEADER_CLOCK
+    // no battery on this device: page number + clock on the right instead (and no page dots)
+    char right[20], pg[10];
+    sprintf(pg, "%d/%d", _page + 1, (int)HomePage::Count);
+    uint32_t now = _rtc->getCurrentTime();
+    if (now < 1700000000) {   // clock not set yet
+      sprintf(right, "%s --:--", pg);
+    } else {
+      DateTime dt(now + (int32_t)_node_prefs->tz_offset * 3600);
+      sprintf(right, "%s %02d:%02d", pg, dt.hour(), dt.minute());
+    }
+    int right_w = display.getTextWidth(right);
+    display.drawTextRightAlign(display.width() - 1, 2, right);
+    display.drawTextEllipsized(0, 2, display.width() - right_w - 6, filtered_name);
+
+    OffsetDisplay body(display, HEADER_BODY_SHIFT);
+    return renderPage(body);
+  }
+
+  int renderPage(DisplayDriver& display) {
+    char tmp[80];
+#else
     display.setCursor(0, 2);
     display.print(filtered_name);
 
@@ -303,6 +367,8 @@ public:
         display.fillRect(x, y, 2, 2);
       }
     }
+
+#endif
 
     if (_page == HomePage::FIRST) {
       display.setColor(UIColor::primary_txt);
@@ -355,9 +421,15 @@ public:
       }
     } else if (_page == HomePage::RECENT) {
       the_mesh.getRecentlyHeard(recent, UI_RECENT_LIST_SIZE);
+#if UI_PAGE_TITLES
       display.setColor(UIColor::primary_txt);
-      int y = 20;
-      for (int i = 0; i < UI_RECENT_LIST_SIZE; i++, y += 11) {
+      display.drawTextCentered(display.width() / 2, 16, "Recent adverts");
+      display.setColor(UIColor::secondary_txt);   // empty-list text
+      if (recent[0].name[0] == 0) display.drawTextCentered(display.width() / 2, LIST_TOP + LIST_STEP, "none heard yet");
+#endif
+      display.setColor(UIColor::primary_txt);
+      int y = LIST_TOP;
+      for (int i = 0; i < UI_RECENT_LIST_SIZE; i++, y += LIST_STEP) {
         auto a = &recent[i];
         if (a->name[0] == 0) continue;  // empty slot
         int secs = _rtc->getCurrentTime() - a->recv_timestamp;
@@ -558,9 +630,18 @@ public:
 #if UI_DISCOVER_SCREEN
     } else if (_page == HomePage::DISCOVERY) {
       int count = disc_nodes_count;
+#if UI_PAGE_TITLES
       display.setColor(UIColor::primary_txt);
-      int y = 20;
-      for (int i = 0; i < count; i++, y += 11) {
+      display.drawTextCentered(display.width() / 2, 16, "Repeater discovery");
+      display.setColor(UIColor::secondary_txt);   // empty-list text
+      if (count == 0 && discovery_req_time != 0) {
+        display.drawTextCentered(display.width() / 2, LIST_TOP + LIST_STEP,
+            millis() < discovery_req_time + 5000 ? "searching..." : "none found");
+      }
+#endif
+      display.setColor(UIColor::primary_txt);
+      int y = LIST_TOP;
+      for (int i = 0; i < count; i++, y += LIST_STEP) {
         char name[32];
         auto a = &discovered[i];
         if ((a->name[0] == 0) || !discovery_disp_names) {
@@ -584,10 +665,17 @@ public:
       }
       if (millis() < discovery_req_time + 5000) {
         return 1000; // more frequent updates just after req
+#if UI_PAGE_TITLES
+      } else if (count < DISCOVERED_NODES_TABLE_SIZE) { // hint goes in the last row's place
+        display.setColor(UIColor::secondary_txt);
+        display.drawTextCentered(display.width() / 2, LIST_TOP + LIST_STEP * 3, "discover: " PRESS_LABEL);
+      }
+#else
       } else if (count < DISCOVERED_NODES_TABLE_SIZE -1) { // show only 5 sec after last disc
         y = 10 + 11 * DISCOVERED_NODES_TABLE_SIZE;
         display.drawTextCentered(display.width() / 2, y, "discover: " PRESS_LABEL);
       }
+#endif
 #endif
 #ifndef UI_NO_HIBERNATE
     } else if (_page == HomePage::SHUTDOWN) {
@@ -613,6 +701,7 @@ public:
     }
     if (c == KEY_NEXT || c == KEY_RIGHT) {
       _page = (_page + 1) % HomePage::Count;
+#if !UI_PAGE_TITLES   // those pages have their own titles
       if (_page == HomePage::RECENT) {
         _task->showAlert("Recent adverts", 800);
       }
@@ -620,6 +709,7 @@ public:
       if (_page == HomePage::DISCOVERY) {
         _task->showAlert("Repeater disc", 800);
       }
+#endif
 #endif
       return true;
     }
