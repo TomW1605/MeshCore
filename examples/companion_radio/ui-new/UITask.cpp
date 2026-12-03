@@ -34,6 +34,10 @@
   #define LIST_STEP    11
 #endif
 
+#ifndef UI_HIBERNATE_COLOR   // hibernate page icon; colour screens can set eg. 0xF800 (RGB565 red)
+  #define UI_HIBERNATE_COLOR  UIColor::secondary_txt
+#endif
+
 #ifndef UI_RECENT_LIST_SIZE
   #define UI_RECENT_LIST_SIZE 4
 #endif
@@ -685,8 +689,9 @@ public:
         display.setColor(UIColor::warning_txt);
         display.drawTextCentered(display.width() / 2, 34, "hibernating...");
       } else {
-        display.setColor(UIColor::secondary_txt);
+        display.setColor(UI_HIBERNATE_COLOR);
         display.drawXbm((display.width() - 32) / 2, 18, power_icon, 32, 32);
+        display.setColor(UIColor::secondary_txt);   // hint stays grey like the other pages
         display.drawTextCentered(display.width() / 2, 64 - 11, "hibernate:" PRESS_LABEL);
       }
 #endif
