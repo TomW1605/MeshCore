@@ -86,18 +86,44 @@ public:
   }
 };
 
+// what the sensors page (and its history) shows: board voltage, the sensors, and with
+// UI_SENSORS_SHOW_INTERNAL the MCU temperature (GPS has its own page then)
+static void readLocalSensors(CayenneLPP& lpp) {
+  lpp.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+#if UI_SENSORS_SHOW_INTERNAL   // on-board readings first, then external sensors
+  float mcu_temp = board.getMCUTemperature();
+  if (!isnan(mcu_temp)) lpp.addTemperature(TELEM_CHANNEL_SELF, mcu_temp);
+  sensors.querySensors(0xFF & ~TELEM_PERM_LOCATION, lpp);
+#else
+  sensors.querySensors(0xFF, lpp);
+#endif
+}
+
 class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
     RECENT,
     RADIO,
+#if UI_SENSORS_SHOW_INTERNAL   // sensor-node layout: data pages (sensors, gps) right after radio
+  #if UI_SENSORS_PAGE == 1
+    SENSORS,
+  #endif
+  #if ENV_INCLUDE_GPS == 1
+    GPS,
+  #endif
+#endif
     BLUETOOTH,
     ADVERT,
-#if ENV_INCLUDE_GPS == 1
-    GPS,
+#if SENSOR_SUBSCRIPTIONS
+    SEND_DATA,
 #endif
-#if UI_SENSORS_PAGE == 1
+#if !UI_SENSORS_SHOW_INTERNAL
+  #if ENV_INCLUDE_GPS == 1
+    GPS,
+  #endif
+  #if UI_SENSORS_PAGE == 1
     SENSORS,
+  #endif
 #endif
 #if UI_DISCOVER_SCREEN
     DISCOVERY,
@@ -186,8 +212,7 @@ class HomeScreen : public UIScreen {
     if (millis() > next_sensors_refresh) {
       sensors_lpp.reset();
       sensors_nb = 0;
-      sensors_lpp.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
-      sensors.querySensors(0xFF, sensors_lpp);
+      readLocalSensors(sensors_lpp);
       LPPReader reader (sensors_lpp.getBuffer(), sensors_lpp.getSize());
       uint8_t channel, type;
       while(reader.readHeader(channel, type)) {
@@ -385,6 +410,18 @@ public:
       display.drawXbm((display.width() - 32) / 2, 18, advert_icon, 32, 32);
       display.setColor(UIColor::secondary_txt);
       display.drawTextCentered(display.width() / 2, 64 - 11, "advert: " PRESS_LABEL);
+#if SENSOR_SUBSCRIPTIONS
+    } else if (_page == HomePage::SEND_DATA) {
+      display.setColor(UIColor::corp_blue);
+      display.drawXbm((display.width() - 32) / 2, 18, send_data_icon, 32, 22);
+      display.setTextSize(1);
+      int subs = the_mesh.getActiveSubscriberCount();   // under the icon: how many receivers a push reaches
+      sprintf(tmp, "%d subscriber%s", subs, subs == 1 ? "" : "s");
+      display.setColor(subs > 0 ? UIColor::primary_txt : UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 42, tmp);
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 64 - 11, "send: " PRESS_LABEL);
+#endif
 #if ENV_INCLUDE_GPS == 1
     } else if (_page == HomePage::GPS) {
       LocationProvider* nmea = sensors.getLocationProvider();
@@ -494,6 +531,17 @@ public:
             r.skipData(type);
             strcpy(name, "unk"); sprintf(buf, "");
         }
+#if UI_SENSORS_SHOW_INTERNAL
+        // tell on-board readings apart from external (I2C) sensors
+        if (channel == TELEM_CHANNEL_SELF) {
+          if (type == LPP_VOLTAGE) strcpy(name, "battery");
+          else if (type == LPP_TEMPERATURE) strcpy(name, "mcu temp");
+        } else if (type != LPP_GPS) {
+          char ext[30];
+          snprintf(ext, sizeof(ext), "ext %s", name);
+          strcpy(name, ext);
+        }
+#endif
         display.setCursor(0, y);
         display.setColor(UIColor::secondary_txt);
         display.print(name);
@@ -592,13 +640,27 @@ public:
       }
       return true;
     }
+#if SENSOR_SUBSCRIPTIONS
+    if (c == KEY_ENTER && _page == HomePage::SEND_DATA) {
+      _task->notify(UIEventType::ack);
+      int sent = the_mesh.pushTelemetryNow();
+      if (sent > 0) {
+        char msg[24];
+        sprintf(msg, "Sent to %d sub%s", sent, sent == 1 ? "" : "s");
+        _task->showAlert(msg, 1000);
+      } else {
+        _task->showAlert("No subscribers", 1000);
+      }
+      return true;
+    }
+#endif
 #if ENV_INCLUDE_GPS == 1
     if (c == KEY_ENTER && _page == HomePage::GPS) {
       _task->toggleGPS();
       return true;
     }
 #endif
-#if UI_SENSORS_PAGE == 1
+#if UI_SENSORS_PAGE == 1 && !UI_SENSORS_SHOW_INTERNAL   // sensor-node layout: no action here
     if (c == KEY_ENTER && _page == HomePage::SENSORS) {
       _task->toggleGPS();
       next_sensors_refresh=0;
