@@ -418,6 +418,17 @@ bool ST7735Display::i2c_probe(TwoWire& wire, uint8_t addr) {
 #endif
 
 // Color scheme
+#if UI_DARK_THEME
+ColorVal UIColor::window_bkg = ST77XX_BLACK;
+ColorVal UIColor::title_bkg = ST77XX_BLACK;   // same as window_bkg -> page dots use title_txt
+ColorVal UIColor::title_txt = ST77XX_WHITE;
+ColorVal UIColor::primary_txt = ST77XX_WHITE;
+ColorVal UIColor::secondary_txt = (22 << 11) | (44 << 5) | 22;  // light gray
+ColorVal UIColor::warning_txt = ST77XX_ORANGE;
+ColorVal UIColor::popup_bkg = (2 << 11) | (8 << 5) | 10;        // dark blue-gray
+ColorVal UIColor::popup_txt = ST77XX_WHITE;
+ColorVal UIColor::corp_blue = 0x3D7F;                           // lighter blue, readable on black
+#else
 ColorVal UIColor::window_bkg = ST77XX_WHITE;
 ColorVal UIColor::title_bkg = ST77XX_BLUE;
 ColorVal UIColor::title_txt = ST77XX_WHITE;
@@ -427,6 +438,7 @@ ColorVal UIColor::warning_txt = ST77XX_ORANGE;
 ColorVal UIColor::popup_bkg = ST77XX_CYAN;
 ColorVal UIColor::popup_txt = ST77XX_BLACK;
 ColorVal UIColor::corp_blue = 0x001A;
+#endif
 
 bool ST7735Display::begin() {
   if (!sprite) {
@@ -576,7 +588,7 @@ void ST7735Display::drawXbm(int x, int y, const uint8_t* bits, int w, int h) {
 }
 
 uint16_t ST7735Display::getTextWidth(const char* str) {
-  return sprite->textWidth(str) / SCALE_X;
+  return ceilf(sprite->textWidth(str) / SCALE_X);   // round up, or text "fits" but runs past the edge and wraps
 }
 
 void ST7735Display::endFrame() {
