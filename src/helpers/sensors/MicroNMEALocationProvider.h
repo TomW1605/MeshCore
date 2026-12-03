@@ -50,6 +50,11 @@ class MicroNMEALocationProvider : public LocationProvider {
     unsigned long next_check = 0;
     long time_valid = 0;
     unsigned long _last_time_sync = 0;
+#if GPS_TIME_WITHOUT_FIX
+    long _nofix_prev_ts = 0;     // GPS time seen at the previous 1s check while there's no fix
+    int  _nofix_good = 0;        // consecutive checks where GPS time advanced in step with millis()
+    bool _nofix_synced = false;  // clock was set from no-fix time; re-sync as soon as there's a real fix
+#endif
     static const unsigned long TIME_SYNC_INTERVAL = 1800000; // Re-sync every 30 minutes
 
 #ifdef GPS_L76K
@@ -239,7 +244,11 @@ public :
         if ((long)(millis() - next_check) > 0) {
             next_check = millis() + 1000;
             // Re-enable time sync periodically when GPS has valid fix
-            if (!_time_sync_needed && _clock != NULL && (millis() - _last_time_sync) > TIME_SYNC_INTERVAL) {
+            bool resync = (millis() - _last_time_sync) > TIME_SYNC_INTERVAL;
+#if GPS_TIME_WITHOUT_FIX
+            resync = resync || _nofix_synced;
+#endif
+            if (!_time_sync_needed && _clock != NULL && resync) {
                 _time_sync_needed = true;
             }
             if (_time_sync_needed && time_valid > 2) {
@@ -247,8 +256,34 @@ public :
                     _clock->setCurrentTime(getTimestamp());
                     _time_sync_needed = false;
                     _last_time_sync = millis();
+#if GPS_TIME_WITHOUT_FIX
+                    _nofix_synced = false;
+#endif
                 }
             }
+#if GPS_TIME_WITHOUT_FIX
+            // The receiver usually knows UTC (from a single satellite) long before it has a
+            // position fix, which matters for nodes with no battery that lose the clock on every
+            // power cycle. Only trust it if it's later than the firmware build and has ticked in step
+            // with millis() for 3 checks (rules out stale or default dates), and replace it with fix
+            // time as soon as possible
+            // (before the leap-second count is known it can be a few seconds out).
+            if (_time_sync_needed && _clock != NULL && !_nofix_synced && !isValid()) {
+                long ts = 0;
+                static const long build_ts = DateTime(__DATE__, __TIME__).unixtime() - 86400;   // -1 day: build-PC local time
+                if (nmea.getYear() < 2100) ts = getTimestamp();
+                if (ts < build_ts) ts = 0;   // older than this firmware: GPS doesn't know the date yet
+                long step = ts - _nofix_prev_ts;
+                _nofix_good = (ts > 0 && _nofix_prev_ts > 0 && step >= 1 && step <= 2) ? _nofix_good + 1 : 0;
+                _nofix_prev_ts = ts;
+                if (_nofix_good >= 3) {
+                    _clock->setCurrentTime(ts);
+                    _time_sync_needed = false;
+                    _nofix_synced = true;
+                    _nofix_good = 0;
+                }
+            }
+#endif
             if (isValid()) {
                 time_valid ++;
             }
