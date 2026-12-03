@@ -24,6 +24,24 @@
 
 #include "DataStore.h"
 #include "NodePrefs.h"
+#include "SensorSubscriptions.h"
+
+#ifndef REQ_TYPE_SUBSCRIBE
+  #define REQ_TYPE_SUBSCRIBE      0x08   // telemetry push subscriptions (simple_sensor protocol)
+  #define REQ_TYPE_UNSUBSCRIBE    0x09
+#endif
+
+#ifndef SENSOR_PUSH_CHECK_SECS
+  #define SENSOR_PUSH_CHECK_SECS  60   // how often subscribers' watched values are checked
+#endif
+
+#ifndef SENSOR_PATH_RESET_METERS
+  #define SENSOR_PATH_RESET_METERS  500   // moved this far since a path was known good -> flood
+#endif
+
+#ifndef SENSOR_PATH_PROBE_SECS
+  #define SENSOR_PATH_PROBE_SECS  600     // while flooding pushes, re-try path discovery this often
+#endif
 
 #include <RTClib.h>
 #include <helpers/ArduinoHelpers.h>
@@ -126,6 +144,13 @@ public:
 
   int  getRecentlyHeard(AdvertPath dest[], int max_num);
 
+#if SENSOR_SUBSCRIPTIONS
+  // Take a fresh reading and push it to every active subscriber, whether or not it
+  // has changed. Returns the number of subscribers it was sent to.
+  int pushTelemetryNow();
+  int getActiveSubscriberCount();
+#endif
+
 protected:
   float getAirtimeBudgetFactor() const override;
   int getInterferenceThreshold() const override;
@@ -173,6 +198,19 @@ protected:
 
   uint8_t onContactRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
                            uint8_t len, uint8_t *reply) override;
+  uint8_t calcTelemPermissions(const ContactInfo &contact) const;
+  void fillTelemetry(uint8_t permissions);   // fills 'telemetry' for the given TELEM_PERM_* bits
+#if SENSOR_SUBSCRIPTIONS
+  uint8_t handleSubscriptionRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
+                                    uint8_t len, uint8_t *reply);
+  int pushToSubscribers(bool force);
+  void sendTelemetryPush(const ContactInfo& contact, uint32_t push_tag);
+  bool getCurrentPosition(float& lat, float& lon);
+  void markSubscriberPathOk(const ContactInfo& contact);
+  void checkSubscriberPath(ContactInfo& contact, SensorSubscription& s);
+  void probeSubscriberPath(ContactInfo& contact, SensorSubscription& s);
+  bool isSubscriberProbeResponse(const ContactInfo& contact, uint32_t tag);
+#endif
   void onContactResponse(const ContactInfo &contact, const uint8_t *data, uint8_t len) override;
   void onControlDataRecv(mesh::Packet *packet) override;
   void onRawDataRecv(mesh::Packet *packet) override;
@@ -263,6 +301,11 @@ private:
   unsigned long dirty_contacts_expiry;
 
   TransportKey send_scope;
+
+#if SENSOR_SUBSCRIPTIONS
+  SensorSubscriptions subscriptions;
+  uint32_t last_subs_check;
+#endif
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
   uint8_t out_frame[MAX_FRAME_SIZE + 1];

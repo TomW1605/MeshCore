@@ -412,6 +412,9 @@ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
   _serial->writeFrame(out_frame, 1 + PUB_KEY_SIZE); // NOTE: app may not be connected
 
   dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+#if SENSOR_SUBSCRIPTIONS
+  markSubscriberPathOk(contact);   // fresh path: remember where we are now
+#endif
 }
 
 ContactInfo*  MyMesh::processAck(const uint8_t *data) {
@@ -636,43 +639,51 @@ void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *
   }
 }
 
+uint8_t MyMesh::calcTelemPermissions(const ContactInfo &contact) const {
+  uint8_t permissions = 0;
+  uint8_t cp = contact.flags >> 1; // LSB used as 'favourite' bit (so only use upper bits)
+
+  if (_prefs.telemetry_mode_base == TELEM_MODE_ALLOW_ALL) {
+    permissions = TELEM_PERM_BASE;
+  } else if (_prefs.telemetry_mode_base == TELEM_MODE_ALLOW_FLAGS) {
+    permissions = cp & TELEM_PERM_BASE;
+  }
+
+  if (_prefs.telemetry_mode_loc == TELEM_MODE_ALLOW_ALL) {
+    permissions |= TELEM_PERM_LOCATION;
+  } else if (_prefs.telemetry_mode_loc == TELEM_MODE_ALLOW_FLAGS) {
+    permissions |= cp & TELEM_PERM_LOCATION;
+  }
+
+  if (_prefs.telemetry_mode_env == TELEM_MODE_ALLOW_ALL) {
+    permissions |= TELEM_PERM_ENVIRONMENT;
+  } else if (_prefs.telemetry_mode_env == TELEM_MODE_ALLOW_FLAGS) {
+    permissions |= cp & TELEM_PERM_ENVIRONMENT;
+  }
+  return permissions;
+}
+
+void MyMesh::fillTelemetry(uint8_t permissions) {
+  telemetry.reset();
+  telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+  float temperature = board.getMCUTemperature();
+  if(!isnan(temperature)) { // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
+    telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature); // Built-in MCU Temperature
+  }
+  // query other sensors -- target specific (on-board GPS first, then external sensors)
+  sensors.querySensors(permissions, telemetry);
+}
+
 uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
                                  uint8_t len, uint8_t *reply) {
   if (data[0] == REQ_TYPE_GET_TELEMETRY_DATA) {
-    uint8_t permissions = 0;
-    uint8_t cp = contact.flags >> 1; // LSB used as 'favourite' bit (so only use upper bits)
-
-    if (_prefs.telemetry_mode_base == TELEM_MODE_ALLOW_ALL) {
-      permissions = TELEM_PERM_BASE;
-    } else if (_prefs.telemetry_mode_base == TELEM_MODE_ALLOW_FLAGS) {
-      permissions = cp & TELEM_PERM_BASE;
-    }
-
-    if (_prefs.telemetry_mode_loc == TELEM_MODE_ALLOW_ALL) {
-      permissions |= TELEM_PERM_LOCATION;
-    } else if (_prefs.telemetry_mode_loc == TELEM_MODE_ALLOW_FLAGS) {
-      permissions |= cp & TELEM_PERM_LOCATION;
-    }
-
-    if (_prefs.telemetry_mode_env == TELEM_MODE_ALLOW_ALL) {
-      permissions |= TELEM_PERM_ENVIRONMENT;
-    } else if (_prefs.telemetry_mode_env == TELEM_MODE_ALLOW_FLAGS) {
-      permissions |= cp & TELEM_PERM_ENVIRONMENT;
-    }
+    uint8_t permissions = calcTelemPermissions(contact);
 
     uint8_t perm_mask = ~(data[1]);    // NEW: first reserved byte (of 4), is now inverse mask to apply to permissions
     permissions &= perm_mask;
 
     if (permissions & TELEM_PERM_BASE) { // only respond if base permission bit is set
-      telemetry.reset();
-      telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
-      // query other sensors -- target specific
-      sensors.querySensors(permissions, telemetry);
-
-      float temperature = board.getMCUTemperature();
-      if(!isnan(temperature)) { // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
-        telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature); // Built-in MCU Temperature
-      }
+      fillTelemetry(permissions);
 
       memcpy(reply, &sender_timestamp,
              4); // reflect sender_timestamp back in response packet (kind of like a 'tag')
@@ -681,6 +692,10 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
       memcpy(&reply[4], telemetry.getBuffer(), tlen);
       return 4 + tlen;
     }
+#if SENSOR_SUBSCRIPTIONS
+  } else if (data[0] == REQ_TYPE_SUBSCRIBE || data[0] == REQ_TYPE_UNSUBSCRIBE) {
+    return handleSubscriptionRequest(contact, sender_timestamp, data, len, reply);
+#endif
   } else if (_listener) {
     return _listener->onUnhandledRequest(contact, sender_timestamp, data, len, reply);
   }
@@ -690,6 +705,10 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
 void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, uint8_t len) {
   uint32_t tag;
   memcpy(&tag, data, 4);
+
+#if SENSOR_SUBSCRIPTIONS
+  if (len >= 4 && isSubscriberProbeResponse(contact, tag)) return;   // our own path probe: not for the app
+#endif
 
   if (pending_login && memcmp(&pending_login, contact.id.pub_key, 4) == 0) { // check for login response
     // yes, is response to pending sendLogin()
@@ -1001,6 +1020,21 @@ void MyMesh::begin() {
   bootstrapRTCfromContacts();
   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
+#if SENSOR_SUBSCRIPTIONS
+  subscriptions.load(_store->getPrimaryFS());
+  last_subs_check = 0;
+  // we may have moved while powered off, so don't trust stored paths to subscribers:
+  // first pushes flood, and the replies they trigger re-learn the paths
+  for (int i = 0; i < subscriptions.capacity(); i++) {
+    SensorSubscription* s = subscriptions.get(i);
+    if (!s->isUsed()) continue;
+    ContactInfo* c = lookupContactByPubKey(s->pub_key, PUB_KEY_SIZE);
+    if (c && c->out_path_len != OUT_PATH_UNKNOWN) {
+      resetPathTo(*c);
+      dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+    }
+  }
+#endif
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
@@ -2431,6 +2465,14 @@ void MyMesh::loop() {
     saveContacts();
     dirty_contacts_expiry = 0;
   }
+
+#if SENSOR_SUBSCRIPTIONS
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (now >= last_subs_check + SENSOR_PUSH_CHECK_SECS || now < last_subs_check) {
+    last_subs_check = now;
+    pushToSubscribers(false);   // only where watched values changed enough
+  }
+#endif
 }
 
 bool MyMesh::advert() {
@@ -2452,3 +2494,176 @@ bool MyMesh::advert() {
 bool MyMesh::hasPendingWork() const {
   return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
 }
+
+#if SENSOR_SUBSCRIPTIONS
+// Same wire format as simple_sensor: [req type][push_tag:4][timeout_secs:2][reserved][min_deltas_len][min_deltas]
+uint8_t MyMesh::handleSubscriptionRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
+                                          uint8_t len, uint8_t *reply) {
+  memcpy(reply, &sender_timestamp, 4);   // reflect sender_timestamp back as the tag
+
+  if (data[0] == REQ_TYPE_UNSUBSCRIBE) {   // always allowed
+    if (subscriptions.remove(contact.id.pub_key)) subscriptions.save(_store->getPrimaryFS());
+    memset(&reply[4], 0, 8);   // success
+    getRNG()->random(&reply[12], 2);   // entropy for packet-hash uniqueness
+    return 12 + 2;
+  }
+
+  // SUBSCRIBE
+  const uint8_t* payload = &data[1];
+  uint8_t payload_len = len - 1;
+  uint16_t timeout_secs = 0;
+  bool allowed = (calcTelemPermissions(contact) & TELEM_PERM_BASE) != 0;   // same rule as telemetry requests
+  if (allowed && payload_len >= 8) {
+    uint32_t push_tag;
+    memcpy(&push_tag, &payload[0], 4);
+    memcpy(&timeout_secs, &payload[4], 2);
+    uint8_t min_deltas_len = payload[7];
+    if (min_deltas_len >= 3 && min_deltas_len <= SUBS_MAX_DELTAS && payload_len >= 8 + min_deltas_len) {
+      uint32_t expiry = timeout_secs == SUBS_TIMEOUT_NEVER ? SUBS_EXPIRY_NEVER
+                                                           : getRTCClock()->getCurrentTime() + timeout_secs;
+      if (subscriptions.put(contact.id.pub_key, push_tag, expiry, &payload[8], min_deltas_len)) {
+        subscriptions.save(_store->getPrimaryFS());
+        if (contact.out_path_len != OUT_PATH_UNKNOWN) markSubscriberPathOk(contact);   // they just reached us
+      } else {
+        timeout_secs = 0;
+      }
+    } else {
+      timeout_secs = 0;
+    }
+  }
+  memcpy(&reply[4], &timeout_secs, 2);   // granted expiry secs (0 = rejected)
+  memset(&reply[6], 0, 2);   // reserved
+  // scope name: companion floods use its default/app scope, so no named region here
+  reply[8] = 0;
+  return 8;
+}
+
+void MyMesh::sendTelemetryPush(const ContactInfo& contact, uint32_t push_tag) {
+  uint8_t data[MAX_PACKET_PAYLOAD];
+  uint8_t tlen = telemetry.getSize();
+  if (8 + tlen > sizeof(data)) return;
+  memcpy(data, &push_tag, 4);
+  uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+  memcpy(&data[4], &timestamp, 4);
+  memcpy(&data[8], telemetry.getBuffer(), tlen);
+
+  mesh::Packet* pkt = createDatagram(PAYLOAD_TYPE_RESPONSE, contact.id, contact.getSharedSecret(self_id), data, 8 + tlen);
+  if (pkt) {
+    if (contact.out_path_len != OUT_PATH_UNKNOWN) {
+      sendDirect(pkt, contact.out_path, contact.out_path_len);
+    } else {
+      sendFloodScoped(contact, pkt);
+    }
+  }
+}
+
+int MyMesh::pushToSubscribers(bool force) {
+  uint32_t now = getRTCClock()->getCurrentTime();
+  int sent = 0;
+  for (int i = 0; i < subscriptions.capacity(); i++) {
+    SensorSubscription* s = subscriptions.get(i);
+    if (!s->isUsed() || now > s->expiry_timestamp) continue;
+
+    ContactInfo* contact = lookupContactByPubKey(s->pub_key, PUB_KEY_SIZE);
+    if (contact == NULL) continue;   // contact removed; subscription stays until it expires
+
+    uint8_t permissions = calcTelemPermissions(*contact);
+    if (!(permissions & TELEM_PERM_BASE)) continue;   // telemetry since disallowed
+
+    checkSubscriberPath(*contact, *s);   // moved too far? then flood instead of direct
+
+    fillTelemetry(permissions);
+    char why[48];
+    uint16_t trig_mask;
+    if (!SensorSubscriptions::checkChanged(*s, telemetry.getBuffer(), telemetry.getSize(), force,
+                                           why, sizeof(why), &trig_mask)) continue;
+
+    sendTelemetryPush(*contact, s->push_tag);
+    sent++;
+    if (contact->out_path_len == OUT_PATH_UNKNOWN) probeSubscriberPath(*contact, *s);
+  }
+  return sent;
+}
+
+int MyMesh::pushTelemetryNow() {
+  return pushToSubscribers(true);
+}
+
+// ---- path freshness for a node that moves around -------------------------------------
+// Pushes are not acknowledged, so a dead direct path (e.g. we drove out of range of its
+// first repeater) would fail silently. Instead: remember where we were when the path to a
+// subscriber was last known to work; once we've moved more than SENSOR_PATH_RESET_METERS
+// from there (GPS), forget the path so pushes flood. The subscriber's companion answers a
+// flood push with a return path, which gives us a fresh direct path again.
+
+bool MyMesh::getCurrentPosition(float& lat, float& lon) {
+  LocationProvider* gps = sensors.getLocationProvider();
+  if (gps == NULL || !gps->isEnabled() || !gps->isValid()) return false;
+  lat = sensors.node_lat;
+  lon = sensors.node_lon;
+  return lat != 0 || lon != 0;
+}
+
+static float approxDistanceMeters(float lat1, float lon1, float lat2, float lon2) {
+  // equirectangular approximation, plenty for distances of a few km
+  const float deg = 0.01745329f;
+  float x = (lon2 - lon1) * deg * cosf((lat1 + lat2) * 0.5f * deg);
+  float y = (lat2 - lat1) * deg;
+  return sqrtf(x*x + y*y) * 6371000.0f;
+}
+
+// While we're flooding pushes to a subscriber, every so often send it a flooded
+// path-discovery request (base telemetry only, same as the app's path discovery). Its reply
+// comes back as a return path, giving us a direct path again, and the reciprocal path it
+// triggers gives the subscriber a fresh direct path to us -- no client action needed.
+// Needs the subscriber's companion to allow (base) telemetry for our contact.
+void MyMesh::probeSubscriberPath(ContactInfo& contact, SensorSubscription& s) {
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (s.probe_at != 0 && now >= s.probe_at && now < s.probe_at + SENSOR_PATH_PROBE_SECS) return;   // rate limit
+
+  uint8_t req_data[9];
+  req_data[0] = REQ_TYPE_GET_TELEMETRY_DATA;
+  req_data[1] = ~(TELEM_PERM_BASE);   // inverse permissions mask: only base telemetry
+  memset(&req_data[2], 0, 3);         // reserved
+  getRNG()->random(&req_data[5], 4);  // make packet-hash unique
+  uint32_t tag, est_timeout;
+  if (sendRequest(contact, req_data, sizeof(req_data), tag, est_timeout) != MSG_SEND_FAILED) {   // floods: no path
+    s.probe_tag = tag;
+    s.probe_at = now;
+  }
+}
+
+bool MyMesh::isSubscriberProbeResponse(const ContactInfo& contact, uint32_t tag) {
+  SensorSubscription* s = subscriptions.find(contact.id.pub_key);
+  if (s && s->probe_tag != 0 && s->probe_tag == tag) {
+    s->probe_tag = 0;
+    return true;
+  }
+  return false;
+}
+
+void MyMesh::markSubscriberPathOk(const ContactInfo& contact) {
+  SensorSubscription* s = subscriptions.find(contact.id.pub_key);
+  if (s) s->path_has_pos = getCurrentPosition(s->path_lat, s->path_lon);
+}
+
+void MyMesh::checkSubscriberPath(ContactInfo& contact, SensorSubscription& s) {
+  if (contact.out_path_len == OUT_PATH_UNKNOWN) return;   // already flooding
+
+  float lat, lon;
+  if (!getCurrentPosition(lat, lon)) return;   // no fix: can't tell if we've moved
+  if (!s.path_has_pos) {   // path learned before we had a fix: take this as the reference
+    s.path_lat = lat; s.path_lon = lon; s.path_has_pos = true;
+    return;
+  }
+  if (approxDistanceMeters(s.path_lat, s.path_lon, lat, lon) > SENSOR_PATH_RESET_METERS) {
+    resetPathTo(contact);   // next sends flood, and re-learn a path
+    s.path_has_pos = false;
+    dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+  }
+}
+
+int MyMesh::getActiveSubscriberCount() {
+  return subscriptions.countActive(getRTCClock()->getCurrentTime());
+}
+#endif
