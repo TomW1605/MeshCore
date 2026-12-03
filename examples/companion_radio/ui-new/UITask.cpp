@@ -158,6 +158,9 @@ class HomeScreen : public UIScreen {
     GPS,
   #endif
 #endif
+#if SENSOR_SUBSCRIPTIONS
+    PUSH_LOG,
+#endif
     BLUETOOTH,
     ADVERT,
 #if SENSOR_SUBSCRIPTIONS
@@ -630,6 +633,31 @@ public:
       }
       if (sensors_scroll) sensors_scroll_offset = (sensors_scroll_offset+1)%sensors_nb;
       else sensors_scroll_offset = 0;
+#endif
+#if SENSOR_SUBSCRIPTIONS
+    } else if (_page == HomePage::PUSH_LOG) {   // newest first, what triggered each push
+#if UI_PAGE_TITLES
+      display.setColor(UIColor::primary_txt);
+      display.drawTextCentered(display.width() / 2, 16, "Push log");
+#endif
+      int n = the_mesh.getPushLogCount();
+      if (n == 0) {
+        display.setColor(UIColor::secondary_txt);
+        display.drawTextCentered(display.width() / 2, LIST_TOP + LIST_STEP, "no pushes yet");
+      }
+      int tx = display.getTextWidth("00:00 ");
+      int y = LIST_TOP;
+      for (int k = 0; k < n && k < 4; k++, y += LIST_STEP) {
+        uint32_t t;
+        const char* why;
+        if (!the_mesh.getPushLogEntry(k, t, why)) break;
+        DateTime dt(t + (int32_t)_node_prefs->tz_offset * 3600);
+        sprintf(tmp, "%02d:%02d", dt.hour(), dt.minute());
+        display.setColor(UIColor::secondary_txt);
+        display.drawTextLeftAlign(0, y, tmp);
+        display.setColor(UIColor::primary_txt);
+        display.drawTextEllipsized(tx, y, display.width() - tx, why);
+      }
 #endif
 #if UI_DISCOVER_SCREEN
     } else if (_page == HomePage::DISCOVERY) {
