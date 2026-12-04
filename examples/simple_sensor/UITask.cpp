@@ -1,4 +1,6 @@
+#if SENSOR_PAGED_UI   // the other sensor builds use the shared helpers/ui/server UI
 #include "UITask.h"
+#include "SensorMesh.h"
 #include <Arduino.h>
 #include <helpers/CommonCLI.h>
 #include <helpers/sensors/LPPDataHelpers.h>
@@ -244,7 +246,7 @@ void UITask::renderGpsPage() {
     _display->drawTextCentered(_display->width() / 2, CONTENT_Y + 6, "No GPS");
     return;
   }
-  if (!gps->isEnabled()) {
+  if (!gps->isGpsOn()) {
     _display->drawTextCentered(_display->width() / 2, CONTENT_Y + 6, "GPS off");
     _display->setColor(UIColor::secondary_txt);
     _display->drawTextCentered(_display->width() / 2, CONTENT_Y + 6 + LINE_H, "CLI: gps on");
@@ -252,7 +254,7 @@ void UITask::renderGpsPage() {
   }
   bool fix = gps->isValid();
   _display->setCursor(0, CONTENT_Y);
-  snprintf(tmp, sizeof(tmp), "%s  %ld sats", fix ? "Fix" : "Searching", gps->satellitesCount());
+  snprintf(tmp, sizeof(tmp), "%s  %ld sats", fix ? "Fix" : (gps->isActive() ? "Searching" : "Asleep"), gps->satellitesCount());   // asleep: periodic GPS between acquisitions
   _display->print(tmp);
 
   if (!fix && _sensors->node_lat == 0 && _sensors->node_lon == 0) return;   // nothing known yet
@@ -430,3 +432,5 @@ void UITask::loop() {
     }
   }
 }
+
+#endif

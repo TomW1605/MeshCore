@@ -182,5 +182,14 @@ public:
   bool setChannel(int idx, const ChannelDetails& src);
   int findChannelIdx(const mesh::GroupChannel& ch);
 
+  virtual void savePrefs() { }
+  virtual void enterCLIRescue() { }
+
+  // telemetry push hooks for the UI (implemented by companion builds with SENSOR_SUBSCRIPTIONS)
+  virtual int pushTelemetryNow() { return 0; }
+  virtual int getActiveSubscriberCount() { return 0; }
+  virtual int getPushLogCount() const { return 0; }
+  virtual bool getPushLogEntry(int k, uint32_t& time, const char*& why) const { return false; }
+
   void loop();
 };

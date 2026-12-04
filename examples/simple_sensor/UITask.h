@@ -3,7 +3,11 @@
 #include <helpers/ui/DisplayDriver.h>
 #include <helpers/CommonCLI.h>
 #include <helpers/SensorManager.h>
-#include "SensorMesh.h"
+
+// Paged sensor-node UI (SENSOR_PAGED_UI builds); the others use helpers/ui/server
+
+class SensorMesh;
+namespace mesh { class MainBoard; }
 
 class UITask {
   DisplayDriver* _display;
@@ -38,6 +42,7 @@ class UITask {
   void wake();
 public:
   UITask(DisplayDriver& display) : _display(&display) { _next_read = _next_refresh = 0; }
+  UITask(mesh::MainBoard* board, DisplayDriver* display) : _display(display) { _next_read = _next_refresh = 0; }
   void begin(NodePrefs* node_prefs, const char* build_date, const char* firmware_version, SensorMesh* mesh, SensorManager* sensors);
 
   void loop();
