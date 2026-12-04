@@ -41,7 +41,7 @@ struct SensorSubscription {
   uint32_t probe_tag;      // tag of our last path-discovery request to this subscriber
   uint32_t probe_at;       // when it was sent (epoch secs), 0 = never
 
-  // GPS watch: position in the last push (min_deltas entry [ch][LPP_GPS][meters:2 BE]) (RAM only)
+  // GPS watch: position in the last push (min_deltas entry [ch][LPP_GPS][distance:4, mm][unused:5]) (RAM only)
   float    gps_ref_lat, gps_ref_lon;
   bool     gps_ref_valid;
 

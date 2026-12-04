@@ -174,10 +174,10 @@ static float findValue(const uint8_t* buf, uint8_t len, uint8_t channel, uint8_t
   return 0.0f;   // not found
 }
 
-#define GPS_WATCH_SIZE  2   // a GPS min_deltas entry holds a distance in meters (uint16 BE), not an LPP GPS value
-
+// A GPS min_deltas entry is the same size as an LPP GPS value (9 bytes), as in simple_sensor,
+// but holds a distance: an LPP_DISTANCE value (4 bytes, mm, unsigned) and 5 unused bytes.
 static uint8_t watchSize(uint8_t type) {
-  return type == LPP_GPS ? GPS_WATCH_SIZE : LPPData::getDataSize(type);
+  return LPPData::getDataSize(type);
 }
 
 static bool findGPS(const uint8_t* buf, uint8_t len, uint8_t channel, float& lat, float& lon) {
@@ -263,7 +263,8 @@ bool SensorSubscriptions::checkChanged(SensorSubscription& s, const uint8_t* tel
 
     bool hit = false;
     if (t == LPP_GPS) {   // moved more than N meters since the last pushed position?
-      uint16_t meters = ((uint16_t)s.min_deltas[i + 2] << 8) | s.min_deltas[i + 3];
+      float meters = LPPData::getFloat(&s.min_deltas[i + 2], LPPData::getDataSize(LPP_DISTANCE),
+                                       LPPData::getMultiplier(LPP_DISTANCE), false);
       float lat, lon;
       if (findGPS(telem, telem_len, ch, lat, lon)) {   // no position (no fix): can't tell, so no trigger
         if (!s.gps_ref_valid) {

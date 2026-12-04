@@ -89,9 +89,9 @@ WATCH_TYPES = {
     "ppm":      (125, 2, 1, False),
     "percent":  (120, 1, 1, False),
     "distance": (130, 4, 1000, False),
-    # special: push when the GPS position moved more than DELTA meters since the last push
-    # (companion builds with SENSOR_SUBSCRIPTIONS only; the entry holds meters, not a GPS value)
-    "gps":      (136, 2, 1, False),
+    # special: push when the GPS position moved more than DELTA meters since the last push.
+    # The entry is GPS-sized (9 bytes) but holds a distance (4 bytes, mm) + 5 unused bytes.
+    "gps":      (136, 4, 1000, False),
 }
 LPP_GPS = 136
 
@@ -171,7 +171,10 @@ def encode_watch(spec):
         name, ch, delta = spec.split(":")
         t, size, mult, _signed = WATCH_TYPES[name]
         raw = round(float(delta) * mult)
-        return bytes([int(ch), t]) + raw.to_bytes(size, "big")
+        entry = bytes([int(ch), t]) + raw.to_bytes(size, "big")
+        if t == LPP_GPS:
+            entry += bytes(5)   # pad to the 9-byte size of an LPP GPS value
+        return entry
     except (ValueError, KeyError):
         raise argparse.ArgumentTypeError(
             f"bad --watch '{spec}', expected TYPE:CHANNEL:DELTA with TYPE one of {', '.join(WATCH_TYPES)}")
@@ -323,9 +326,6 @@ def main():
     pub, ctype, name = find_sensor(comp, args.sensor)
     is_companion = ctype == ADV_TYPE_CHAT
     print(f"{'companion' if is_companion else 'sensor'}: {name} ({pub[:6].hex()})")
-    if not is_companion and not args.unsubscribe and any(w[1] == LPP_GPS for w in (args.watch or [])):
-        fail("--watch gps:... is only supported by companion-sensor firmware (SENSOR_SUBSCRIPTIONS), "
-             "not by simple_sensor nodes")
     if not is_companion and not args.unsubscribe and len(min_deltas) > MAX_MIN_DELTAS:
         fail(f"--watch entries total {len(min_deltas)} bytes; sensor nodes accept at most {MAX_MIN_DELTAS} "
              f"(companion-sensor firmware accepts {MAX_MIN_DELTAS_COMPANION})")

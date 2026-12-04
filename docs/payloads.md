@@ -162,7 +162,7 @@ Gets information about the node, possibly including the following:
 | min deltas len | 1            | byte length of LPP encoded min_deltas   |
 | min deltas     | (variable)   | LPP encoded min_deltas   |
 
-Companion builds with `SENSOR_SUBSCRIPTIONS` also accept a GPS entry in min deltas: channel, type 136 (GPS), then a 2-byte big-endian distance in meters. A push is sent once the reported position has moved further than that from the position in the last push. These builds accept up to 32 bytes of min deltas (simple_sensor accepts 14).
+A GPS entry in min deltas watches for movement: channel, type 136 (GPS), then 9 bytes (the size of an LPP GPS value) holding a 4-byte big-endian distance in millimetres (as LPP distance) and 5 unused bytes. A push is sent once the reported position has moved further than that from the position in the last push. Companion builds with `SENSOR_SUBSCRIPTIONS` accept this too, and up to 32 bytes of min deltas (simple_sensor accepts 14).
 
 #### Unsubscribe from Telemetry push - (Sensor nodes)
 
